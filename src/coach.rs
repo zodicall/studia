@@ -298,11 +298,16 @@ mod date_serde {
     use chrono::NaiveDate;
     use serde::{Deserialize, Deserializer, Serializer, de};
 
-    pub fn serialize<S: Serializer>(date: &NaiveDate, s: S) -> std::result::Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        date: &NaiveDate,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         s.serialize_str(&date.format("%Y-%m-%d").to_string())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<NaiveDate, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<NaiveDate, D::Error> {
         let raw = String::deserialize(d)?;
         NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(de::Error::custom)
     }
@@ -398,16 +403,7 @@ pub fn detect_adapt_trigger(
     }
 
     check_eod_trigger(
-        store,
-        root,
-        subject,
-        course,
-        due,
-        start,
-        day,
-        total_days,
-        today_cfg,
-        &done,
+        store, root, subject, course, due, start, day, total_days, today_cfg, &done,
     )
 }
 
@@ -437,11 +433,10 @@ fn check_eod_trigger(
     if !any_done_today {
         return Ok(None);
     }
-    let pending_runnable = today_cfg
-        .tasks
-        .iter()
-        .enumerate()
-        .any(|(idx, t)| !done.get(idx).copied().unwrap_or(false) && is_runnable_cmd(&t.command));
+    let pending_runnable =
+        today_cfg.tasks.iter().enumerate().any(|(idx, t)| {
+            !done.get(idx).copied().unwrap_or(false) && is_runnable_cmd(&t.command)
+        });
     if pending_runnable {
         return Ok(None);
     }
@@ -510,11 +505,7 @@ fn build_adapt_context(
 }
 
 /// Önerilen plan değişikliğinin kullanıcıya gösterilecek kısa önizleme satırları.
-pub fn proposal_preview(
-    course: &CourseConfig,
-    proposal: &PlanProposal,
-    lang: Lang,
-) -> Vec<String> {
+pub fn proposal_preview(course: &CourseConfig, proposal: &PlanProposal, lang: Lang) -> Vec<String> {
     proposal
         .adapted_days
         .iter()

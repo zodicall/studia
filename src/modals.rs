@@ -127,11 +127,33 @@ impl PlanEditModal {
 }
 
 #[derive(Clone, Debug)]
+pub struct NotebookLmCourseSettings {
+    pub subject: String,
+    pub linked: Option<String>,
+    pub notebooks: Vec<crate::notebooklm::NotebookSummary>,
+    pub feedback: Option<String>,
+    pub previewed: bool,
+    pub selected: usize,
+}
+
+pub(crate) enum NotebookLmCourseAction {
+    List,
+    Bind(String),
+    Create,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    Preview,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    Upload,
+}
+
+#[derive(Clone, Debug)]
 pub struct AiSettingsModal {
     pub native_lang: String,
     pub provider_idx: usize,
     pub model: String,
     pub effort_idx: usize,
+    pub translate_model: String,
+    pub translate_effort_idx: usize,
     pub base_url: String,
     pub gemini_key_input: String,
     pub gemini_key_dirty: bool,
@@ -141,8 +163,12 @@ pub struct AiSettingsModal {
     pub openai_key_masked: Option<String>,
     pub custom_cmd: String,
     pub timeout_secs: String,
+    pub notebooklm_settings: std::collections::BTreeMap<String, String>,
+    pub notebooklm_course: Option<NotebookLmCourseSettings>,
     pub field: usize,
     pub statuses: Vec<ai::ProviderStatus>,
+    pub discovered_models: std::collections::BTreeMap<AiProvider, Vec<String>>,
+    pub models_loading: bool,
     pub env_overrides: Vec<&'static str>,
     pub test_result: Option<(bool, String)>,
     pub error: Option<String>,
@@ -159,6 +185,10 @@ impl AiSettingsModal {
             .effort
             .and_then(|eff| AiEffort::ALL.iter().position(|&e| e == eff))
             .map_or(0, |i| i + 1);
+        let translate_effort_idx = cfg
+            .translate_effort
+            .and_then(|eff| AiEffort::ALL.iter().position(|&e| e == eff))
+            .map_or(0, |i| i + 1);
         let statuses = ai::probe_providers(&cfg, lang);
         let gemini_key_masked = cfg.gemini_api_key.as_deref().map(config::mask_secret_tail);
         let openai_key_masked = cfg.openai_api_key.as_deref().map(config::mask_secret_tail);
@@ -167,6 +197,8 @@ impl AiSettingsModal {
             provider_idx,
             model: cfg.model.clone().unwrap_or_default(),
             effort_idx,
+            translate_model: cfg.translate_model.clone().unwrap_or_default(),
+            translate_effort_idx,
             base_url: cfg.base_url.clone().unwrap_or_default(),
             gemini_key_input: String::new(),
             gemini_key_dirty: false,
@@ -176,8 +208,12 @@ impl AiSettingsModal {
             openai_key_masked,
             custom_cmd: cfg.custom_cmd.clone().unwrap_or_default(),
             timeout_secs: cfg.timeout_secs.to_string(),
+            notebooklm_settings: Default::default(),
+            notebooklm_course: None,
             field: 0,
             statuses,
+            discovered_models: std::collections::BTreeMap::new(),
+            models_loading: false,
             env_overrides: config::env_overrides(),
             test_result: None,
             error: None,
@@ -224,8 +260,48 @@ impl AiSettingsModal {
         self.error = None;
     }
 
+    pub fn translate_effort(&self) -> Option<AiEffort> {
+        if self.translate_effort_idx == 0 {
+            None
+        } else {
+            AiEffort::ALL.get(self.translate_effort_idx - 1).copied()
+        }
+    }
+
+    pub fn cycle_translate_effort(&mut self, delta: isize) {
+        let total = (AiEffort::ALL.len() + 1) as isize;
+        self.translate_effort_idx =
+            ((self.translate_effort_idx as isize + delta).rem_euclid(total)) as usize;
+        self.error = None;
+    }
+
+    /// Returns live-discovered CLI models for `provider` when available, else static presets.
+    /// For `AiProvider::Auto`, falls back to the resolved provider's models if known.
+    pub fn suggested_models_for(&self, provider: AiProvider) -> Vec<String> {
+        let effective = if provider == AiProvider::Auto {
+            self.build_config()
+                .ok()
+                .and_then(|cfg| {
+                    ai::resolve_provider(&cfg, &|bin| config::find_cli_in_path(bin)).ok()
+                })
+                .unwrap_or(AiProvider::Auto)
+        } else {
+            provider
+        };
+        if let Some(live) = self.discovered_models.get(&effective)
+            && !live.is_empty()
+        {
+            return live.clone();
+        }
+        effective
+            .suggested_models()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
     pub fn cycle_suggested_model(&mut self, delta: isize) {
-        let presets = self.provider().suggested_models();
+        let presets = self.suggested_models_for(self.provider());
         if presets.is_empty() {
             return;
         }
@@ -233,23 +309,51 @@ impl AiSettingsModal {
         let total = (presets.len() + 1) as isize;
         let current = presets
             .iter()
-            .position(|&m| m == self.model.trim())
+            .position(|m| m == self.model.trim())
             .map_or(0, |i| i + 1) as isize;
         let next = (current + delta).rem_euclid(total) as usize;
         self.model = if next == 0 {
             String::new()
         } else {
-            presets[next - 1].to_string()
+            presets[next - 1].clone()
+        };
+        self.error = None;
+    }
+
+    pub fn cycle_suggested_translate_model(&mut self, delta: isize) {
+        let presets = self.suggested_models_for(self.provider());
+        if presets.is_empty() {
+            return;
+        }
+        let total = (presets.len() + 1) as isize;
+        let current = presets
+            .iter()
+            .position(|m| m == self.translate_model.trim())
+            .map_or(0, |i| i + 1) as isize;
+        let next = (current + delta).rem_euclid(total) as usize;
+        self.translate_model = if next == 0 {
+            String::new()
+        } else {
+            presets[next - 1].clone()
         };
         self.error = None;
     }
 
     pub fn build_config(&self) -> Result<AiConfig> {
+        if self.provider() == AiProvider::NotebookLm {
+            crate::notebooklm::validate_settings(&self.notebooklm_settings)?;
+        }
         let model_trimmed = self.model.trim();
         let model = if model_trimmed.is_empty() {
             None
         } else {
             Some(config::validate_model_identifier(model_trimmed)?.to_string())
+        };
+        let tr_model_trimmed = self.translate_model.trim();
+        let translate_model = if tr_model_trimmed.is_empty() {
+            None
+        } else {
+            Some(config::validate_model_identifier(tr_model_trimmed)?.to_string())
         };
         let base_trimmed = self.base_url.trim();
         let base_url = if base_trimmed.is_empty() {
@@ -285,6 +389,8 @@ impl AiSettingsModal {
             provider: self.provider(),
             model,
             effort: self.effort(),
+            translate_model,
+            translate_effort: self.translate_effort(),
             base_url,
             gemini_api_key,
             openai_api_key,
@@ -297,11 +403,14 @@ impl AiSettingsModal {
         let cfg = self.build_config()?;
         let provider_val = cfg.provider.as_env_str();
         let effort_val = cfg.effort.map(AiEffort::as_env_str);
+        let translate_effort_val = cfg.translate_effort.map(AiEffort::as_env_str);
         let timeout_val = cfg.timeout_secs.to_string();
         let mut updates: Vec<(&str, Option<&str>)> = vec![
             ("STUDIA_AI_PROVIDER", Some(provider_val)),
             ("STUDIA_AI_MODEL", cfg.model.as_deref()),
             ("STUDIA_AI_EFFORT", effort_val),
+            ("STUDIA_TRANSLATE_MODEL", cfg.translate_model.as_deref()),
+            ("STUDIA_TRANSLATE_EFFORT", translate_effort_val),
             ("STUDIA_AI_BASE_URL", cfg.base_url.as_deref()),
             ("STUDIA_AI_CMD", cfg.custom_cmd.as_deref()),
             ("STUDIA_AI_TIMEOUT_SECS", Some(timeout_val.as_str())),
@@ -318,6 +427,22 @@ impl AiSettingsModal {
             updates.push(("OPENAI_API_KEY", val));
             if val.is_none() {
                 updates.push(("STUDIA_OPENAI_API_KEY", None));
+            }
+        }
+        let notebooklm_keys = crate::notebooklm::SETTINGS
+            .iter()
+            .map(|(key, _, _)| (*key, crate::notebooklm::env_key(key)))
+            .collect::<Vec<_>>();
+        if cfg.provider == AiProvider::NotebookLm {
+            for (key, env) in &notebooklm_keys {
+                let value = self
+                    .notebooklm_settings
+                    .get(*key)
+                    .map(|value| value.trim())
+                    .filter(|s| !s.is_empty());
+                if std::env::var_os(env).is_none() {
+                    updates.push((env, value));
+                }
             }
         }
         config::save_dotenv_updates(root, &updates)?;

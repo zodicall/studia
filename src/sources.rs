@@ -231,6 +231,33 @@ fn cache_name(relative: &Path) -> String {
     )
 }
 
+pub(crate) fn course_files(root: &Path, subject: &str) -> Result<(PathBuf, Vec<PathBuf>)> {
+    crate::course::validate_identifier(subject)?;
+    let resources = sources_dir(root).canonicalize()?;
+    let directory = resources.join(subject).canonicalize()?;
+    if directory.parent() != Some(resources.as_path()) {
+        return Err(invalid("Invalid course directory."));
+    }
+    let mut paths = Vec::new();
+    files(&directory, &directory, 0, &mut BTreeSet::new(), &mut paths)?;
+    let mut unique = BTreeSet::new();
+    paths.retain(|path| {
+        let Ok(resolved) = path.canonicalize() else {
+            return false;
+        };
+        let Ok(relative) = resolved.strip_prefix(&directory) else {
+            return false;
+        };
+        relative.components().all(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            !name.starts_with('.') && !SKIPPED_DIRECTORIES.contains(&name.as_ref())
+        }) && resolved.extension().is_some_and(|ext| {
+            ["pdf", "docx", "md", "txt"].contains(&ext.to_string_lossy().to_lowercase().as_str())
+        }) && unique.insert(resolved)
+    });
+    Ok((directory, paths))
+}
+
 pub fn index(root: &Path, force: bool) -> Result<usize> {
     let sources_root = sources_dir(root);
     fs::create_dir_all(&sources_root)?;

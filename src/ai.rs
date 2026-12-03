@@ -668,6 +668,40 @@ pub fn plan_request(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// NotebookLM sorgusu kısa tutulmalı (~5-8 bin karakterde `invalid_argument`).
+/// Planın tam JSON'u yerine gün başlıklarından oluşan, sınırlı bir özet verir.
+const REMOTE_PLAN_OUTLINE_CHARS: usize = 800;
+
+pub fn plan_outline(days: &[DayConfig], lang: Lang) -> String {
+    let mut out = String::new();
+    for (shown, day) in days.iter().enumerate() {
+        let line = format!("{}. {}\n", day.day, day.title.replace(['\r', '\n'], " "));
+        if out.chars().count() + line.chars().count() > REMOTE_PLAN_OUTLINE_CHARS {
+            out.push_str(&format!(
+                "{} {}\n",
+                days.len() - shown,
+                lang.pick("gün daha…", "more days…")
+            ));
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.push_str(lang.pick(
+        "(Özet: yalnız gün başlıkları. Değişiklik gerekirse tüm günleri görevleriyle yeniden yaz.)",
+        "(Outline: day titles only. If changes are needed, rewrite every day with its tasks.)",
+    ));
+    out
+}
+
+fn plan_for_prompt(days: &[DayConfig], compact: bool, lang: Lang) -> String {
+    if compact {
+        plan_outline(days, lang)
+    } else {
+        serde_json::to_string(days).unwrap_or_default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn plan_chat_request(
     course: &CourseConfig,
     subject: &str,
@@ -677,6 +711,7 @@ pub fn plan_chat_request(
     weak_topics: &[(String, i64, i64)],
     due_reviews: i64,
     lang: Lang,
+    compact: bool,
 ) -> (String, Option<String>) {
     let title = course.display_title(subject);
     let (catalog_block, categories_block, weak_block) =
@@ -691,7 +726,7 @@ pub fn plan_chat_request(
     let draft_block = if draft_source.is_empty() {
         String::new()
     } else {
-        let json_plan = serde_json::to_string(draft_source).unwrap_or_default();
+        let json_plan = plan_for_prompt(draft_source, compact, lang);
         let fenced = fence_untrusted(draft_label, &nonce, &json_plan);
         match (lang, current_draft.is_some()) {
             (Lang::Tr, true) => {
@@ -780,9 +815,10 @@ pub fn plan_chat_request(
 pub fn plan_adapt_request(
     ctx: &crate::coach::AdaptContext,
     lang: Lang,
+    compact: bool,
 ) -> (String, Option<String>) {
     let nonce = untrusted_nonce();
-    let remaining_json = serde_json::to_string(&ctx.remaining_plan).unwrap_or_default();
+    let remaining_json = plan_for_prompt(&ctx.remaining_plan, compact, lang);
     let fenced_remaining = fence_untrusted("remaining_plan", &nonce, &remaining_json);
     let catalog_raw = if ctx.catalog.is_empty() {
         lang.pick("(dosya listesi yok)", "(no file catalog)")
@@ -1741,7 +1777,7 @@ fn gemini_thinking_config(model: Option<&str>, effort: AiEffort) -> Value {
             AiEffort::Medium => "medium",
             AiEffort::High | AiEffort::XHigh | AiEffort::Max => "high",
         }
-    } else if m.contains("4-hydrogen") {
+    } else if m.contains("4-hydrogen") || m.contains("4-neon") {
         match effort {
             AiEffort::Minimal | AiEffort::Low => "low",
             AiEffort::Medium => "medium",
@@ -2059,7 +2095,7 @@ fn agy_effort_str(model: Option<&str>, effort: AiEffort) -> Option<&'static str>
         {
             return None;
         }
-        if m.contains("4-hydrogen") {
+        if m.contains("4-hydrogen") || m.contains("4-neon") {
             return Some(match effort {
                 AiEffort::Minimal | AiEffort::Low => "low",
                 AiEffort::Medium => "medium",
@@ -2483,9 +2519,139 @@ fn execute_custom_cmd(
     parse_cli_output(&stdout).map_err(|err| redact_err(err, secrets))
 }
 
+/// Returns the effective `AiConfig` for translation requests.
+/// Uses explicit `translate_model`/`translate_effort` overrides when configured;
+/// otherwise automatically selects `gemini-4-hydrogen` with `low` effort on providers
+/// that support it (`Agy` and `GeminiApi`), leaving other providers untouched.
+pub fn translate_config_for(cfg: &AiConfig, resolved: AiProvider) -> AiConfig {
+    let mut out = cfg.clone();
+    out.provider = resolved;
+    let supports_hydrogen = matches!(resolved, AiProvider::Agy | AiProvider::GeminiApi);
+    if let Some(model) = cfg
+        .translate_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        out.model = Some(model.to_string());
+    } else if supports_hydrogen {
+        out.model = Some(config::DEFAULT_TRANSLATE_MODEL.to_string());
+    }
+    if let Some(effort) = cfg.translate_effort {
+        out.effort = Some(effort);
+    } else if supports_hydrogen {
+        out.effort = Some(config::DEFAULT_TRANSLATE_EFFORT);
+    }
+    out
+}
+
+pub fn generate_translation(root: &Path, prompt: &str, schema: &str) -> Result<String> {
+    let cfg = config::load_ai_config(root)?;
+    let resolved = resolve_provider(&cfg, &|bin| config::find_cli_in_path(bin))?;
+    let translate_cfg = translate_config_for(&cfg, resolved);
+    generate_with_config(root, &translate_cfg, prompt, schema)
+}
+
+fn strip_agy_effort_suffix(model: &str) -> Option<&str> {
+    for suffix in ["-xhigh", "-medium", "-high", "-low", "-max"] {
+        if let Some(base) = model.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// Parses stdout from `agy models` (`<id>\t<Display Name>` per line) into clean model IDs.
+/// Collapses multi-tier effort variants (e.g. `gemini-4-neon-{low,medium,high,xhigh}`) into
+/// their base name so they work cleanly with Studia's separate Effort selector, while keeping
+/// single-variant IDs (e.g. `gpt-oss-120b-medium`, `gemini-pro-orchestrator-neon`) intact.
+pub fn parse_agy_models_output(output: &str) -> Vec<String> {
+    let mut raw_ids: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let token = trimmed.split(['\t', ' ']).next().unwrap_or("").trim();
+        if config::validate_model_identifier(token).is_ok() {
+            raw_ids.push(token);
+        }
+    }
+    let mut base_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for id in &raw_ids {
+        if let Some(base) = strip_agy_effort_suffix(id) {
+            *base_counts.entry(base).or_insert(0) += 1;
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for id in raw_ids {
+        let normalized = match strip_agy_effort_suffix(id) {
+            Some(base) if base_counts.get(base).copied().unwrap_or(0) >= 2 => base.to_string(),
+            _ => id.to_string(),
+        };
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Fetches the live model list from a CLI provider that supports listing (currently `agy models`).
+pub fn fetch_cli_models(provider: AiProvider) -> Result<Vec<String>> {
+    match provider {
+        AiProvider::Agy => {
+            let executable = resolve_cli_binary("agy")?;
+            let mut command = Command::new(executable);
+            command.arg("models");
+            scrub_sensitive_env(&mut command, AiProvider::Agy);
+            let stdout = telegram::command_output_with_timeout(
+                &mut command,
+                "",
+                Some(Duration::from_secs(10)),
+                MAX_CLI_OUTPUT_BYTES,
+                &[],
+            )?;
+            let models = parse_agy_models_output(&stdout);
+            if models.is_empty() {
+                return Err(invalid(
+                    "agy models boş liste döndürdü / agy models returned no models.",
+                ));
+            }
+            Ok(models)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub fn generate(root: &Path, prompt: &str, schema: &str) -> Result<String> {
     let cfg = config::load_ai_config(root)?;
     generate_with_config(root, &cfg, prompt, schema)
+}
+
+pub fn notebooklm_selected(root: &Path) -> bool {
+    config::load_ai_config(root).is_ok_and(|cfg| cfg.provider == AiProvider::NotebookLm)
+}
+
+pub fn generate_for_course(
+    root: &Path,
+    subject: &str,
+    lang: Lang,
+    prompt: &str,
+    schema: &str,
+    translation: bool,
+) -> Result<String> {
+    let cfg = config::load_ai_config(root)?;
+    if cfg.provider == AiProvider::NotebookLm {
+        crate::notebooklm::generate(root, subject, lang, prompt, schema, !translation)
+    } else if translation {
+        generate_translation(root, prompt, schema)
+    } else {
+        generate_with_config(root, &cfg, prompt, schema)
+    }
 }
 
 pub fn generate_with_config(
@@ -2504,6 +2670,7 @@ pub fn generate_with_config(
             execute_cli(cfg, provider, prompt, schema, &secrets)
         }
         AiProvider::Custom => execute_custom_cmd(cfg, prompt, schema, &secrets),
+        AiProvider::NotebookLm => Err(invalid("NotebookLM requires a bound course.")),
         AiProvider::Auto => unreachable!(),
     }
 }
@@ -2632,6 +2799,13 @@ where
                     },
                 }
             }
+            AiProvider::NotebookLm => ProviderStatus {
+                provider,
+                ready: probe("notebooklm-mcp").is_some(),
+                detail: lang
+                    .pick("Yerel MCP bağlantısı", "Local MCP connection")
+                    .into(),
+            },
         })
         .collect()
 }
@@ -2641,6 +2815,9 @@ pub fn probe_providers(cfg: &AiConfig, lang: Lang) -> Vec<ProviderStatus> {
 }
 
 pub fn effective_model_label(cfg: &AiConfig, resolved: AiProvider) -> String {
+    if resolved == AiProvider::NotebookLm {
+        return "NotebookLM MCP".into();
+    }
     if let Some(model) = cfg
         .model
         .as_deref()
@@ -2663,6 +2840,10 @@ pub fn test_connection_with_config(
     let resolved = resolve_provider(cfg, &|bin| config::find_cli_in_path(bin))?;
     let model = effective_model_label(cfg, resolved);
     let started = Instant::now();
+    if resolved == AiProvider::NotebookLm {
+        let info = crate::notebooklm::status(root, Lang::En, crate::notebooklm::settings(root))?;
+        return Ok((resolved, info, started.elapsed().as_millis()));
+    }
     let raw = generate_with_config(
         root,
         cfg,
@@ -2676,6 +2857,45 @@ pub fn test_connection_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebooklm_plan_chat_prompt_stays_short_with_a_large_draft() {
+        let task = crate::course::TaskConfig {
+            command: "/quiz Termodinamiğin Birinci Yasası Kontrol Hacmi 8".into(),
+            label: "Kontrol hacmi enerji dengesi ve sürekli akışlı makineler üzerine soru çöz"
+                .into(),
+        };
+        let draft: Vec<DayConfig> = (1..=crate::plan::MAX_PLAN_DAYS)
+            .map(|day| DayConfig {
+                day,
+                title: format!("Gün {day}: Termodinamik, Akışkanlar ve Isı Transferi Tekrarı"),
+                tasks: vec![task.clone(); 4],
+            })
+            .collect();
+        let catalog: Vec<String> = (0..60).map(|i| format!("KLASOR/kaynak-{i}.pdf")).collect();
+        let request = |compact| {
+            plan_chat_request(
+                &CourseConfig::default(),
+                "ders",
+                "Planı güncelle",
+                Some(&draft),
+                if compact { &[] } else { &catalog },
+                &[],
+                0,
+                Lang::Tr,
+                compact,
+            )
+            .0
+        };
+        let compact = request(true);
+        assert!(
+            compact.chars().count() < 4_000,
+            "{}",
+            compact.chars().count()
+        );
+        assert!(compact.contains("1. Gün 1"));
+        assert!(request(false).contains("\"tasks\""));
+    }
 
     #[test]
     fn agy_output_and_arguments_work() {
@@ -2991,6 +3211,8 @@ mod tests {
             provider: config::AiProvider::Auto,
             model: None,
             effort: None,
+            translate_model: None,
+            translate_effort: None,
             base_url: None,
             gemini_api_key: Some("gem-key".into()),
             openai_api_key: Some("oai-key".into()),
@@ -3494,6 +3716,8 @@ mod tests {
             provider: AiProvider::Custom,
             model: None,
             effort: None,
+            translate_model: None,
+            translate_effort: None,
             base_url: None,
             gemini_api_key: None,
             openai_api_key: None,
@@ -3719,6 +3943,8 @@ mod tests {
             provider: AiProvider::Auto,
             model: None,
             effort: None,
+            translate_model: None,
+            translate_effort: None,
             base_url: None,
             gemini_api_key: Some("AIzaTest".into()),
             openai_api_key: None,
@@ -3869,6 +4095,126 @@ mod tests {
         assert_eq!(
             parse_answer(sample).unwrap(),
             "Doğru cevap: 'however'. Zıtlık bağlacıdır."
+        );
+    }
+
+    #[test]
+    fn translate_config_defaults_to_hydrogen_low_and_respects_overrides() {
+        let base = AiConfig {
+            provider: AiProvider::Auto,
+            model: Some("gemini-4-argon".into()),
+            effort: Some(AiEffort::High),
+            translate_model: None,
+            translate_effort: None,
+            base_url: None,
+            gemini_api_key: None,
+            openai_api_key: None,
+            custom_cmd: None,
+            timeout_secs: 180,
+        };
+
+        // Agy and GeminiApi auto-select gemini-4-hydrogen + low effort.
+        for prov in [AiProvider::Agy, AiProvider::GeminiApi] {
+            let eff = translate_config_for(&base, prov);
+            assert_eq!(eff.provider, prov);
+            assert_eq!(eff.model.as_deref(), Some(config::DEFAULT_TRANSLATE_MODEL));
+            assert_eq!(eff.effort, Some(AiEffort::Low));
+        }
+
+        // Agy CLI args with resolved translate config emit `--model gemini-4-hydrogen --effort low`.
+        let agy_cfg = translate_config_for(&base, AiProvider::Agy);
+        let agy_args = build_cli_args(
+            AiProvider::Agy,
+            "prompt",
+            ANSWER_SCHEMA,
+            agy_cfg.model.as_deref(),
+            agy_cfg.effort,
+            Path::new("/tmp/s.json"),
+            Path::new("/tmp/o.json"),
+        )
+        .unwrap();
+        assert!(
+            agy_args
+                .windows(2)
+                .any(|w| w == ["--model", "gemini-4-hydrogen"])
+        );
+        assert!(agy_args.windows(2).any(|w| w == ["--effort", "low"]));
+
+        // Non-Gemini/non-Agy providers keep user's primary model & effort when unset.
+        for prov in [
+            AiProvider::OpenAiApi,
+            AiProvider::Claude,
+            AiProvider::Codex,
+            AiProvider::Custom,
+        ] {
+            let eff = translate_config_for(&base, prov);
+            assert_eq!(eff.model.as_deref(), Some("gemini-4-argon"));
+            assert_eq!(eff.effort, Some(AiEffort::High));
+        }
+
+        // Explicit translate_model & translate_effort overrides apply on any provider.
+        let custom = AiConfig {
+            translate_model: Some("gemini-3.8-flash".into()),
+            translate_effort: Some(AiEffort::Medium),
+            ..base.clone()
+        };
+        let eff_agy = translate_config_for(&custom, AiProvider::Agy);
+        assert_eq!(eff_agy.model.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(eff_agy.effort, Some(AiEffort::Medium));
+        let eff_oai = translate_config_for(&custom, AiProvider::OpenAiApi);
+        assert_eq!(eff_oai.model.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(eff_oai.effort, Some(AiEffort::Medium));
+    }
+
+    #[test]
+    fn parse_agy_models_output_collapses_multi_tier_variants_and_keeps_singletons() {
+        let sample = "\
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-argon-medium\tGemini 4 Argon (Medium)
+gemini-4-argon-high\tGemini 4 Argon (High)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
+-invalid-flag\tIgnored
+";
+        let models = parse_agy_models_output(sample);
+        assert_eq!(
+            models,
+            vec![
+                "gemini-4-neon",
+                "gemini-4-argon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gpt-oss-120b-medium",
+            ]
+        );
+
+        // 4-neon also supports xhigh effort on Agy and GeminiApi.
+        let agy_neon = build_cli_args(
+            AiProvider::Agy,
+            "prompt",
+            "{}",
+            Some("gemini-4-neon"),
+            Some(AiEffort::XHigh),
+            Path::new("/tmp/s.json"),
+            Path::new("/tmp/o.json"),
+        )
+        .unwrap();
+        assert!(agy_neon.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        let schema = json!({"type":"object"});
+        let gbody_neon = gemini_request_body(
+            Some("gemini-4-neon"),
+            "Hello?",
+            &schema,
+            Some(AiEffort::XHigh),
+        );
+        assert_eq!(
+            gbody_neon["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh"
         );
     }
 }

@@ -1,11 +1,16 @@
 mod ai;
+mod app;
 mod bot;
 mod coach;
 mod config;
 mod course;
 mod exam;
 mod fsrs_engine;
+#[cfg(feature = "gui")]
+mod gui;
 mod i18n;
+mod modals;
+mod notebooklm;
 mod plan;
 mod sources;
 mod store;
@@ -28,9 +33,11 @@ fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Syn
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Tui,
+    Gui,
     Listen,
     Index,
     Doctor,
+    NotebookLm(Vec<String>),
     Help,
     Version,
 }
@@ -78,9 +85,14 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
                 })?);
             }
             "tui" if action.is_none() => action = Some(Action::Tui),
+            "gui" if action.is_none() => action = Some(Action::Gui),
             "listen" if action.is_none() => action = Some(Action::Listen),
             "index" if action.is_none() => action = Some(Action::Index),
             "doctor" if action.is_none() => action = Some(Action::Doctor),
+            "notebooklm" if action.is_none() => {
+                action = Some(Action::NotebookLm(args.collect()));
+                break;
+            }
             _ => {
                 let detected = Lang::detect_system(lang, None, None);
                 return Err(invalid(detected.cli_usage()));
@@ -228,6 +240,17 @@ fn doctor_report(root: &Path, lang: Lang) -> String {
                         "STUDIA_AI_CMD missing"
                     }
                 ),
+                AiProvider::NotebookLm => {
+                    let values = notebooklm::settings(root);
+                    match notebooklm::validate_settings(&values) {
+                        Err(err) => err.to_string(),
+                        Ok(()) if values.contains_key("URL") || values.contains_key("COMMAND")
+                            || config::find_cli_in_path("notebooklm-mcp").is_some() => {
+                            lang.pick("NotebookLM yapılandırıldı. Bağlantı testi: studia notebooklm status", "NotebookLM configured. Connection test: studia notebooklm status").into()
+                        }
+                        Ok(()) => lang.pick("notebooklm-mcp PATH'te bulunamadı", "notebooklm-mcp not found in PATH").into(),
+                    }
+                }
                 AiProvider::Auto => {
                     if ai_cfg.gemini_api_key.is_some() {
                         "auto -> GeminiApi (key set)".into()
@@ -327,6 +350,30 @@ fn run() -> Result<()> {
         Action::Help => println!("{}", lang.cli_usage()),
         Action::Version => println!("studia {}", env!("CARGO_PKG_VERSION")),
         Action::Doctor => println!("{}", doctor_report(&parsed.root, lang)),
+        Action::NotebookLm(args) => {
+            let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+            if refs.as_slice() == ["login"] {
+                return notebooklm::login(&parsed.root, lang);
+            }
+            let (subject, command) = match refs.as_slice() {
+                ["status", subject] => (Some(*subject), vec!["status"]),
+                [
+                    action @ ("bind" | "create" | "sync" | "sources" | "remove" | "auto" | "types"
+                    | "chat" | "studio"),
+                    subject,
+                    rest @ ..,
+                ] => {
+                    let mut command = vec![*action];
+                    command.extend_from_slice(rest);
+                    (Some(*subject), command)
+                }
+                _ => (None, refs),
+            };
+            println!(
+                "{}",
+                notebooklm::command(&parsed.root, subject, &command, lang)?
+            );
+        }
         Action::Index => println!(
             "{} {}",
             sources::index(&parsed.root, true)?,
@@ -334,6 +381,19 @@ fn run() -> Result<()> {
         ),
         Action::Listen => bot::listen_with_cli(&parsed.root, lang, parsed.lang)?,
         Action::Tui => tui::run_with(&parsed.root, lang)?,
+        Action::Gui => {
+            #[cfg(feature = "gui")]
+            {
+                gui::run_with(&parsed.root, lang)?;
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                return Err(invalid(lang.pick(
+                    "GUI desteği bu derlemede etkin değil. `--features gui` ile yeniden derleyin: cargo run --features gui -- gui",
+                    "GUI support is not enabled in this build. Rebuild with `--features gui`: cargo run --features gui -- gui",
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -368,6 +428,7 @@ mod tests {
         }
         assert_eq!(parse_arguments([]).unwrap().action, Action::Tui);
         assert_eq!(parse_arguments(["tui".into()]).unwrap().action, Action::Tui);
+        assert_eq!(parse_arguments(["gui".into()]).unwrap().action, Action::Gui);
     }
 
     #[test]

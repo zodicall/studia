@@ -504,7 +504,8 @@ mod tests {
                 }],
             },
         ];
-        let updated = apply_adapted_days(dir.path(), &store, "math", start, 2, replacement).unwrap();
+        let updated =
+            apply_adapted_days(dir.path(), &store, "math", start, 2, replacement).unwrap();
         assert_eq!(updated.plan.len(), 3);
         assert_eq!(updated.plan[0].title, "Diagnostic");
         assert_eq!(updated.plan[1].day, 2);

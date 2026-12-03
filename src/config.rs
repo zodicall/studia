@@ -10,6 +10,8 @@ pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+pub const DEFAULT_TRANSLATE_MODEL: &str = "gemini-4-hydrogen";
+pub const DEFAULT_TRANSLATE_EFFORT: AiEffort = AiEffort::Low;
 pub const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
 
 pub const SENSITIVE_ENV_VARS: [&str; 8] = [
@@ -23,7 +25,7 @@ pub const SENSITIVE_ENV_VARS: [&str; 8] = [
     "ANTHROPIC_API_KEY",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AiProvider {
     Auto,
     GeminiApi,
@@ -32,10 +34,11 @@ pub enum AiProvider {
     Claude,
     Codex,
     Custom,
+    NotebookLm,
 }
 
 impl AiProvider {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Auto,
         Self::GeminiApi,
         Self::OpenAiApi,
@@ -43,6 +46,7 @@ impl AiProvider {
         Self::Claude,
         Self::Codex,
         Self::Custom,
+        Self::NotebookLm,
     ];
 
     pub fn as_env_str(self) -> &'static str {
@@ -54,6 +58,7 @@ impl AiProvider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Custom => "custom",
+            Self::NotebookLm => "notebooklm",
         }
     }
 
@@ -69,16 +74,18 @@ impl AiProvider {
             (Self::Codex, _) => "Codex CLI",
             (Self::Custom, Lang::Tr) => "Özel Komut (custom)",
             (Self::Custom, Lang::En) => "Custom Command (custom)",
+            (Self::NotebookLm, _) => "NotebookLM (MCP)",
         }
     }
 
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
             Self::GeminiApi => &[
-                "gemini-3.8-flash",
-                "gemini-4-hydrogen",
+                "gemini-4-neon",
                 "gemini-4-argon",
+                "gemini-4-hydrogen",
                 "gemini-4-carbon",
+                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-pro-preview",
                 "gemini-2.5-pro",
@@ -96,6 +103,9 @@ impl AiProvider {
                 "llama4",
             ],
             Self::Claude => &[
+                "sonnet",
+                "opus",
+                "haiku",
                 "claude-sonnet-5-5",
                 "claude-opus-5-5",
                 "claude-haiku-5-5",
@@ -104,14 +114,15 @@ impl AiProvider {
             ],
             Self::Codex => &["gpt-6.1-sol", "gpt-6-astra", "gpt-5.3-codex", "o4-mini"],
             Self::Agy => &[
-                "gemini-4-hydrogen",
+                "gemini-4-neon",
                 "gemini-4-argon",
+                "gemini-4-hydrogen",
                 "gemini-3.8-flash",
-                "claude-sonnet-5-5",
                 "claude-opus-5-5",
+                "claude-sonnet-5-5",
                 "gpt-oss-120b-medium",
             ],
-            Self::Auto | Self::Custom => &[],
+            Self::Auto | Self::Custom | Self::NotebookLm => &[],
         }
     }
 }
@@ -183,6 +194,8 @@ pub struct AiConfig {
     pub provider: AiProvider,
     pub model: Option<String>,
     pub effort: Option<AiEffort>,
+    pub translate_model: Option<String>,
+    pub translate_effort: Option<AiEffort>,
     pub base_url: Option<String>,
     pub gemini_api_key: Option<String>,
     pub openai_api_key: Option<String>,
@@ -326,6 +339,7 @@ pub fn parse_provider(raw: &str) -> Result<AiProvider> {
         "claude" => Ok(AiProvider::Claude),
         "codex" => Ok(AiProvider::Codex),
         "custom" => Ok(AiProvider::Custom),
+        "notebooklm" => Ok(AiProvider::NotebookLm),
         other => Err(invalid(format!("Unknown AI provider: {other}"))),
     }
 }
@@ -368,6 +382,18 @@ pub fn load_ai_config(root: &Path) -> Result<AiConfig> {
         Some(raw) => parse_effort(&raw)?,
         None => None,
     };
+    let translate_model = match env.get("STUDIA_TRANSLATE_MODEL") {
+        Some(m) => {
+            let trimmed = m.trim();
+            validate_model_identifier(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let translate_effort = match env.get("STUDIA_TRANSLATE_EFFORT") {
+        Some(raw) => parse_effort(&raw)?,
+        None => None,
+    };
     let timeout_secs = match env.get("STUDIA_AI_TIMEOUT_SECS") {
         Some(raw) => raw
             .trim()
@@ -379,6 +405,8 @@ pub fn load_ai_config(root: &Path) -> Result<AiConfig> {
         provider,
         model,
         effort,
+        translate_model,
+        translate_effort,
         base_url,
         gemini_api_key,
         openai_api_key,
@@ -642,10 +670,12 @@ pub fn insecure_env_files(root: &Path) -> Vec<PathBuf> {
     flagged
 }
 
-pub const AI_ENV_VARS: [&str; 10] = [
+pub const AI_ENV_VARS: [&str; 12] = [
     "STUDIA_AI_PROVIDER",
     "STUDIA_AI_MODEL",
     "STUDIA_AI_EFFORT",
+    "STUDIA_TRANSLATE_MODEL",
+    "STUDIA_TRANSLATE_EFFORT",
     "STUDIA_AI_BASE_URL",
     "GEMINI_API_KEY",
     "STUDIA_GEMINI_API_KEY",

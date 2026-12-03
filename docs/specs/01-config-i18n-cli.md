@@ -10,7 +10,7 @@
 | ID | Requirement |
 | :--- | :--- |
 | `CLI-1` | Binary accepts optional global flags before or after the subcommand: `--root <dir>` (default `.`), `--lang <tr\|en>`, `--help \| -h`, `--version \| -V`. |
-| `CLI-2` | Supported subcommands: `tui` (default when omitted), `listen`, `index`, and `doctor`. |
+| `CLI-2` | Supported subcommands: `tui` (default when omitted), `gui` (requires `--features gui`; without it, exits non-zero with a bilingual rebuild hint), `listen`, `index`, and `doctor`. |
 | `CLI-3` | Unknown flags, missing flag values, invalid `--lang` values, or unknown subcommands exit with non-zero status and an actionable bilingual usage error. |
 
 ### Acceptance Criteria (`CLI-*`)

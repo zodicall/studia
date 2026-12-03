@@ -88,8 +88,8 @@ impl Lang {
 
     pub fn cli_usage(self) -> &'static str {
         self.pick(
-            "Kullanım: studia [--root <dizin>] [--lang <tr|en>] [tui|listen|index|doctor]\n\nSeçenekler:\n  --root <dizin>    Çalışma kök dizini (varsayılan: geçerli dizin)\n  --lang <tr|en>    Arayüz ve AI dili\n  -h, --help        Yardımı göster\n  -V, --version     Sürümü göster",
-            "Usage: studia [--root <dir>] [--lang <tr|en>] [tui|listen|index|doctor]\n\nOptions:\n  --root <dir>      Workspace root directory (default: current directory)\n  --lang <tr|en>    UI and AI language\n  -h, --help        Show help\n  -V, --version     Show version",
+            "Kullanım: studia [--root <dizin>] [--lang <tr|en>] [tui|gui|listen|index|doctor|notebooklm]\n\nSeçenekler:\n  --root <dizin>    Çalışma kök dizini (varsayılan: geçerli dizin)\n  --lang <tr|en>    Arayüz ve AI dili\n  -h, --help        Yardımı göster\n  -V, --version     Sürümü göster",
+            "Usage: studia [--root <dir>] [--lang <tr|en>] [tui|gui|listen|index|doctor|notebooklm]\n\nOptions:\n  --root <dir>      Workspace root directory (default: current directory)\n  --lang <tr|en>    UI and AI language\n  -h, --help        Show help\n  -V, --version     Show version",
         )
     }
 }

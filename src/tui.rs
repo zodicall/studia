@@ -1,8 +1,6 @@
-mod app;
-mod modals;
 mod ui;
 
-use crate::{Result, config, i18n::Lang};
+use crate::{Result, app, config, i18n::Lang};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
     execute,

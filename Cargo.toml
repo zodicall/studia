@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["study", "flashcards", "tui", "telegram-bot", "spaced-repetition"]
 categories = ["command-line-utilities"]
 
+[features]
+default = []
+gui = ["dep:gpui-kit"]
+gui-test = ["gui", "gpui-kit/test-support"]
+
 [dependencies]
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,3 +27,8 @@ quick-xml = "0.39"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 crossterm = "0.29"
 fsrs = "7"
+rmcp = { version = "=3.5.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["rt", "time"] }
+sha2 = "0.10"
+gpui-kit = { version = "0.10.0", optional = true }

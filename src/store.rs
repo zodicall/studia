@@ -262,6 +262,15 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn state_entries(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT key,value FROM state WHERE instr(key,?1)=1")?;
+        Ok(query
+            .query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute("INSERT INTO state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, value])?;
         Ok(())
@@ -380,7 +389,7 @@ impl Store {
         topic: &str,
         questions: Vec<Question>,
     ) -> Result<Vec<StoredQuestion>> {
-        self.add_questions_with_flag(subject, topic, false, questions)
+        self.add_questions_with_flag(subject, topic, false, questions, None)
     }
 
     pub fn add_exam_questions(
@@ -389,7 +398,17 @@ impl Store {
         topic: &str,
         questions: Vec<Question>,
     ) -> Result<Vec<StoredQuestion>> {
-        self.add_questions_with_flag(subject, topic, true, questions)
+        self.add_questions_with_flag(subject, topic, true, questions, None)
+    }
+
+    pub(crate) fn import_notebooklm_quiz(
+        &mut self,
+        key: &str,
+        subject: &str,
+        questions: Vec<Question>,
+    ) -> Result<usize> {
+        self.add_questions_with_flag(subject, "NotebookLM Studio", false, questions, Some(key))
+            .map(|saved| saved.len())
     }
 
     fn add_questions_with_flag(
@@ -398,8 +417,17 @@ impl Store {
         topic: &str,
         is_exam: bool,
         questions: Vec<Question>,
+        import_key: Option<&str>,
     ) -> Result<Vec<StoredQuestion>> {
         let tx = self.conn.transaction()?;
+        if let Some(key) = import_key
+            && tx.execute(
+                "INSERT OR IGNORE INTO state(key,value) VALUES(?1,'imported')",
+                [key],
+            )? == 0
+        {
+            return Ok(vec![]);
+        }
         let mut saved = vec![];
         let at = now();
         let exam_flag: i64 = if is_exam { 1 } else { 0 };
@@ -1051,7 +1079,33 @@ impl Store {
         cards: Vec<NewFlashcard>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Flashcard>> {
+        self.add_flashcards_with_import(cards, now, None)
+    }
+
+    pub(crate) fn import_notebooklm_cards(
+        &mut self,
+        key: &str,
+        cards: Vec<NewFlashcard>,
+    ) -> Result<usize> {
+        self.add_flashcards_with_import(cards, Utc::now(), Some(key))
+            .map(|saved| saved.len())
+    }
+
+    fn add_flashcards_with_import(
+        &mut self,
+        cards: Vec<NewFlashcard>,
+        now: DateTime<Utc>,
+        import_key: Option<&str>,
+    ) -> Result<Vec<Flashcard>> {
         let tx = self.conn.transaction()?;
+        if let Some(key) = import_key
+            && tx.execute(
+                "INSERT OR IGNORE INTO state(key,value) VALUES(?1,'imported')",
+                [key],
+            )? == 0
+        {
+            return Ok(vec![]);
+        }
         let now_str = now.to_rfc3339();
         let mut saved = Vec::with_capacity(cards.len());
         for card in cards {

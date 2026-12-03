@@ -20,7 +20,7 @@
 
 ## Özellikler
 
-- **Terminal Arayüzü (TUI) ve Telegram Botu**: 6 sekmeli klavye odaklı terminal arayüzünden (`Sor`, `Quiz`, `Tekrar`, `İstatistik`, `Bugün`, `Denemeler`) veya Telegram üzerinden (`studia listen`) aynı ilerleme ve veritabanıyla (`data/studia.db`) çalışın.
+- **Terminal Arayüzü (TUI), Masaüstü GUI ve Telegram Botu**: Klavye odaklı terminal arayüzünden çalışın, isteğe bağlı GPU hızlandırmalı **GPUI Kit Masaüstü Stüdyosu**'nu başlatın (`--features gui` → `studia gui`) veya Telegram üzerinden (`studia listen`) aynı veritabanıyla (`data/studia.db`) çalışın.
 - **Canlı Çift Dil Desteği (`tr` / `en`)**: Başlangıçta sistem dilini otomatik algılar (`--lang > veritabanı > STUDIA_LANG > sistem dili > en`); çalışma sırasında TUI'da `F4` tuşuyla veya bot/TUI komut satırında `/lang tr|en` ile anında değiştirilebilir.
 - **Dersten Bağımsız Yapı**: `resources/<ders>/` altına notlarınızı ekleyin; isterseniz `course.json` ile eğitmen kimliği, deneme sınavı soru/şık sayısı, kategori dağılımı ve günlük çalışma planı tanımlayın.
 - **Esnek Yapay Zeka Sağlayıcıları**: Gemini HTTP API, OpenAI (veya `STUDIA_AI_BASE_URL` üzerinden Ollama gibi OpenAI uyumlu sunucular), CLI araçları (`agy`, `claude`, `codex`) ve özel komut şablonları (`STUDIA_AI_PROVIDER=custom`) desteklenir.
@@ -34,8 +34,10 @@ flowchart LR
   Notes["resources/ders/\npdf · docx · md · txt · course.json"] --> Indexer["Yerel İndeksleyici"]
   Indexer --> DB[("SQLite (data/studia.db)\nLeitner 1-5 · Planlar · Geçmiş")]
   DB <--> TUI["Terminal TUI (ratatui)"]
+  DB <--> GUI["Masaüstü Stüdyosu (gpui-kit)\ncargo run --features gui -- gui"]
   DB <--> Bot["Telegram Botu (studia listen)"]
   TUI <--> AI["AI Sağlayıcıları\nGemini · OpenAI/Ollama · CLI · Özel"]
+  GUI <--> AI
   Bot <--> AI
   DB --> Anki["Anki Desteleri (anki/*.txt)"]
 ```
@@ -71,12 +73,14 @@ cargo build --release --locked
    cp examples/general-course/course.json resources/Matematik/course.json
    ```
 
-3. Sistem kontrolünü çalıştırın, kaynakları indeksleyin ve TUI'yı başlatın:
+3. Sistem kontrolünü çalıştırın, kaynakları indeksleyin ve TUI'yı (veya isteğe bağlı GPUI Kit masaüstü stüdyosunu) başlatın:
 
    ```bash
    cargo run --release -- doctor
    cargo run --release -- index
    cargo run --release -- --lang tr
+   # İsteğe bağlı GPU hızlandırmalı masaüstü stüdyosu:
+   cargo run --release --features gui -- gui
    ```
 
 ## Yapay Zeka Sağlayıcı Ayarları
@@ -86,7 +90,7 @@ cargo build --release --locked
 
 | Değişken | Açıklama | Varsayılan |
 | :--- | :--- | :--- |
-| `STUDIA_AI_PROVIDER` | `auto`, `gemini`, `openai`, `agy`, `claude`, `codex`, `custom` | `auto` |
+| `STUDIA_AI_PROVIDER` | `auto`, `gemini`, `openai`, `agy`, `claude`, `codex`, `custom`, `notebooklm` | `auto` |
 | `STUDIA_AI_MODEL` | İsteğe bağlı model adı | Sağlayıcı varsayılanı |
 | `STUDIA_AI_EFFORT` | İsteğe bağlı düşünme eforu (`minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`) | Sağlayıcı varsayılanı |
 | `STUDIA_AI_BASE_URL` | Özel API adresi (örn. yerel Ollama için `http://localhost:11434/v1`) | Sağlayıcı varsayılanı |
@@ -97,6 +101,24 @@ cargo build --release --locked
 | `STUDIA_LANG` | Başlangıç dili (`tr` \| `en`) | Otomatik |
 
 `STUDIA_AI_PROVIDER=auto` iken kontrol sırası: `GEMINI_API_KEY` → `OPENAI_API_KEY` → `PATH` üzerinde `agy` → `claude` → `codex`.
+
+## NotebookLM
+
+[Topluluk NotebookLM MCP sunucusunu](https://github.com/jacob-bd/gemini-notebook-mcp-cli) kur ve `nlm login` ile kendi Google hesabında oturum aç. Studia’nın AI Ayarları’nda **NotebookLM** seç, **Bağlantıyı Test Et** ile profili kontrol edip kaydet. Sağlayıcıyı `.env` içinde `STUDIA_AI_PROVIDER=notebooklm` ile de seçebilirsin. Studia PATH’teki sunucuyu otomatik bulur. Mevcut yerel HTTP sunucusu için yerel MCP adresini gir ve sunucunun dosya ve indirme klasörlerini ortak dosya sisteminde ayarla.
+
+Çalışma alanı dizininde defter seç, ardından kaynak önizlemesini inceleyip yüklemeyi uygula.
+
+```sh
+studia notebooklm list
+studia notebooklm bind "Matematik" "<defter-kimliği>"
+studia notebooklm sync "Matematik"
+studia notebooklm sync "Matematik" --apply
+studia notebooklm auto "Matematik" on
+```
+
+Masaüstünde **AI Ayarları → Ders defteri → Defterleri Getir** ile mevcut bir defteri aktif derse bağla veya yeni defter oluştur. GUI’den ders kaynaklarını önizleyip yükleyebilirsin. TUI’da F5 ile ayarları aç, Ctrl+L ile defterleri getir, oklarla seç ve Enter ile bağla. `/notebooklm sync` yükleme önizlemesini gösterir ve `/notebooklm sync --apply` yükler.
+
+**Planla**, **Quiz**, **Kartlar**, **Denemeler**, **Koç** ve **Sor** seçili dersin defterini kullanır. Planla’da hedefini anlat, oluşan taslağı incele ve kaydet. Quiz ve kart içe aktarma, çalışma rehberi ve sesli özet için `/notebooklm studio` kullan. Telegram’da `/notebooklm` ders bağlantısını gösterir. Yüklenen dosyalar Google hesabındaki deftere gider. Tekrar takvimi, puanlar ve kayıtlı çalışma içeriği Studia’da saklanır. [MCP ayarları](.env.example)
 
 ## Telegram Bot Kurulumu
 
@@ -135,10 +157,12 @@ Hazır, telif hakkı içermeyen örnek şablonlar:
 ### CLI Kullanımı
 
 ```text
-studia [--root <dizin>] [--lang tr|en] [tui|listen|index|doctor]
+studia [--root <dizin>] [--lang tr|en] [tui|gui|listen|index|doctor]
 studia --help | -h
 studia --version | -V
 ```
+
+*(Not: `gui` komutu `--features gui` ile derlenmeyi gerektirir; varsayılan derleme hafif ve başsız (headless) ortamlara uygundur.)*
 
 ### TUI Kısayolları
 

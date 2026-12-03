@@ -174,8 +174,9 @@ pub struct ScheduleOutcome {
 
 fn build_fsrs(weights: Option<&[f32]>) -> Result<FSRS> {
     match weights {
-        Some(w) if !w.is_empty() => FSRS::new(w)
-            .map_err(|err| invalid(format!("FSRS model error: {err}"))),
+        Some(w) if !w.is_empty() => {
+            FSRS::new(w).map_err(|err| invalid(format!("FSRS model error: {err}")))
+        }
         _ => Ok(FSRS::default()),
     }
 }
@@ -297,8 +298,7 @@ pub fn schedule_card(
         }
         (CardState::Review, BinaryRating::Again) => {
             updated.lapses += 1;
-            if updated.lapses >= LEECH_LAPSE_INTERVAL
-                && updated.lapses % LEECH_LAPSE_INTERVAL == 0
+            if updated.lapses >= LEECH_LAPSE_INTERVAL && updated.lapses % LEECH_LAPSE_INTERVAL == 0
             {
                 updated.is_leech = true;
                 became_leech = true;
@@ -369,11 +369,7 @@ fn apply_memory(card: &mut Flashcard, mem: MemoryState) {
 }
 
 /// Returns `(again_label, good_label)` for the 2-button UI in the requested language.
-pub fn preview_ratings(
-    card: &Flashcard,
-    now: DateTime<Utc>,
-    lang: Lang,
-) -> (String, String) {
+pub fn preview_ratings(card: &Flashcard, now: DateTime<Utc>, lang: Lang) -> (String, String) {
     let again = schedule_card(card, BinaryRating::Again, now, None)
         .map(|o| match lang {
             Lang::Tr => o.interval_label_tr,
@@ -538,10 +534,7 @@ mod tests {
     #[test]
     fn cloze_masks_front_and_bolds_back() {
         let raw = "The {{c1::mitochondria::organelle}} produces {{c2::ATP}}.";
-        assert_eq!(
-            format_cloze_front(raw),
-            "The [organelle…] produces [ … ]."
-        );
+        assert_eq!(format_cloze_front(raw), "The [organelle…] produces [ … ].");
         assert_eq!(
             format_cloze_back(raw),
             "The **mitochondria** produces **ATP**."

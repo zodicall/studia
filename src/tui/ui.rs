@@ -1,8 +1,8 @@
-use super::app::{
+use crate::app::{
     ANKI_TAB, AnkiSession, AnkiView, App, CoachMode, CoachReply, DenemeChat, Input, PLAN_TAB,
     PlanChat, tabs,
 };
-use super::modals::{AiSettingsModal, Modal, PlanEditModal, PlanEditPrompt, TASK_CMD_KINDS};
+use crate::modals::{AiSettingsModal, Modal, PlanEditModal, PlanEditPrompt, TASK_CMD_KINDS};
 use crate::{bot, config::AiProvider, fsrs_engine, i18n::Lang, plan};
 use chrono::{Days, Utc};
 use ratatui::{
@@ -2755,6 +2755,80 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
     };
     let selected_provider = m.provider();
     let provider_val = format!("◀ {} ▶", selected_provider.display_name(lang));
+    if selected_provider == crate::config::AiProvider::NotebookLm {
+        let mut fields = vec![
+            (lang.pick("Ana dil", "Native language"), native_val),
+            (lang.pick("Sağlayıcı", "Provider"), provider_val.as_str()),
+        ];
+        fields.extend(crate::notebooklm::SETTINGS.iter().map(|&(key, tr, en)| {
+            (
+                lang.pick(tr, en),
+                m.notebooklm_settings.get(key).map_or("", String::as_str),
+            )
+        }));
+        let course = m.notebooklm_course.as_ref();
+        let current = course
+            .and_then(|course| course.notebooks.get(course.selected))
+            .map(|book| book.title.as_str())
+            .or_else(|| course.and_then(|course| course.linked.as_deref()))
+            .unwrap_or(lang.pick("Defter seçilmedi", "No notebook selected"));
+        fields.push((lang.pick("Defterleri getir", "Load notebooks"), "Ctrl+L"));
+        fields.push((
+            lang.pick(
+                "Defter seç · ←→ · Enter bağla",
+                "Choose notebook · ←→ · Enter links",
+            ),
+            current,
+        ));
+        fields.push((
+            lang.pick("Yeni defter oluştur", "Create notebook"),
+            course.map_or("", |course| course.subject.as_str()),
+        ));
+        fields.push((lang.pick("Bağlantıyı Test Et", "Test Connection"), "Ctrl+T"));
+        fields.push((lang.pick("Kaydet", "Save"), "Ctrl+S"));
+        let visible = usize::from(inner.height.saturating_sub(4)).max(1);
+        let start = m.field.saturating_sub(visible.saturating_sub(1));
+        let mut lines = fields
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .map(|(row, (label, value))| {
+                let style = if row == m.field {
+                    Style::default().fg(BASE).bg(ACCENT)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                Line::styled(format!(" {}  {}", label, value), style)
+            })
+            .collect::<Vec<_>>();
+        lines.push(Line::styled(
+            lang.pick(
+                "↑↓ Alan · Ctrl+L Defterleri getir · /notebooklm sync kaynaklar",
+                "↑↓ Field · Ctrl+L Load notebooks · /notebooklm sync sources",
+            ),
+            Style::default().fg(MUTED),
+        ));
+        if let Some(error) = &m.error {
+            lines.push(Line::styled(error.clone(), Style::default().fg(WARN)));
+        } else if let Some(feedback) = course.and_then(|course| course.feedback.as_ref()) {
+            lines.extend(
+                feedback
+                    .lines()
+                    .take(3)
+                    .map(|line| Line::raw(line.to_owned())),
+            );
+        } else if let Some((ok, result)) = &m.test_result {
+            for line in result.lines().take(3) {
+                lines.push(Line::styled(
+                    line.to_owned(),
+                    Style::default().fg(if *ok { GOOD } else { WARN }),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     let model_val = if m.model.is_empty() {
         lang.pick("(varsayılan)", "(default)")
     } else {
@@ -2763,6 +2837,15 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
     let effort_val = match m.effort() {
         Some(eff) => format!("◀ {} ▶", eff.display_name(lang)),
         None => format!("◀ {} ▶", lang.pick("(varsayılan)", "(default)")),
+    };
+    let translate_model_val = if m.translate_model.is_empty() {
+        lang.pick("(otomatik: hydrogen)", "(auto: hydrogen)")
+    } else {
+        m.translate_model.as_str()
+    };
+    let translate_effort_val = match m.translate_effort() {
+        Some(eff) => format!("◀ {} ▶", eff.display_name(lang)),
+        None => format!("◀ {} ▶", lang.pick("(otomatik: low)", "(auto: low)")),
     };
     let base_val = if m.base_url.is_empty() {
         lang.pick("(varsayılan)", "(default)")
@@ -2803,7 +2886,7 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
         ));
     }
 
-    let test_style = if m.field == 9 {
+    let test_style = if m.field == 11 {
         Style::default()
             .fg(BASE)
             .bg(ACCENT)
@@ -2811,7 +2894,7 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
     } else {
         Style::default().fg(ACCENT).bg(SURFACE)
     };
-    let save_style = if m.field == 10 {
+    let save_style = if m.field == 12 {
         Style::default()
             .fg(BASE)
             .bg(GOOD)
@@ -2839,7 +2922,11 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
             lang.pick("Model", "Model"),
             model_val,
             m.field == 2,
-            Some(lang.pick("←/→ hazır · yaz: özel", "←/→ preset · type custom")),
+            Some(if m.models_loading {
+                lang.pick("modeller yükleniyor…", "fetching models…")
+            } else {
+                lang.pick("←/→ hazır · Ctrl+R yenile", "←/→ preset · Ctrl+R refresh")
+            }),
         ),
         field_row(
             lang.pick("Düşünme Eforu", "Effort"),
@@ -2848,33 +2935,45 @@ fn draw_ai_settings(frame: &mut Frame, area: Rect, m: &AiSettingsModal, lang: La
             Some("←/→"),
         ),
         field_row(
+            lang.pick("Çeviri Modeli", "Translate Model"),
+            translate_model_val,
+            m.field == 4,
+            Some(lang.pick("←/→ hazır · yaz: özel", "←/→ preset · type custom")),
+        ),
+        field_row(
+            lang.pick("Çeviri Eforu", "Translate Effort"),
+            &translate_effort_val,
+            m.field == 5,
+            Some("←/→"),
+        ),
+        field_row(
             lang.pick("Base URL", "Base URL"),
             base_val,
-            m.field == 4,
+            m.field == 6,
             Some("OpenAI / Gemini URL"),
         ),
         field_row(
             "GEMINI_API_KEY",
             &gemini_disp,
-            m.field == 5,
+            m.field == 7,
             Some(lang.pick("yaz: değiştir · Del/Bksp: sil", "type: set · Bksp: clear")),
         ),
         field_row(
             "OPENAI_API_KEY",
             &openai_disp,
-            m.field == 6,
+            m.field == 8,
             Some(lang.pick("yaz: değiştir · Del/Bksp: sil", "type: set · Bksp: clear")),
         ),
         field_row(
             "STUDIA_AI_CMD",
             custom_val,
-            m.field == 7,
+            m.field == 9,
             Some("{prompt} {schema}"),
         ),
         field_row(
             lang.pick("Zaman aşımı (sn)", "Timeout (sec)"),
             &m.timeout_secs,
-            m.field == 8,
+            m.field == 10,
             Some("0 = limitsiz"),
         ),
         Line::raw(""),
@@ -2969,7 +3068,7 @@ mod tests {
     fn every_tab_and_the_help_overlay_render_at_normal_and_small_sizes() {
         let (_root, mut app) = app_with_subject();
         for (width, height) in [(100, 30), (80, 24), (60, 16)] {
-            for tab in 0..crate::tui::app::tabs(app.lang).len() {
+            for tab in 0..crate::app::tabs(app.lang).len() {
                 app.tab = tab;
                 assert!(!render(&app, width, height).is_empty());
             }
@@ -2998,12 +3097,12 @@ mod tests {
     #[test]
     fn coach_chat_shows_breakdown_above_the_reply_at_small_sizes() {
         let (_root, mut app) = app_with_subject();
-        app.tab = super::super::app::DENEME_TAB;
+        app.tab = crate::app::DENEME_TAB;
         app.deneme_chat = Some(DenemeChat {
             session: 1,
             label: "Deneme 1: 1/80 doğru".into(),
             breakdown: "Cevaplanan: 1/80\n".into(),
-            turns: vec![super::super::app::DenemeTurn {
+            turns: vec![crate::app::DenemeTurn {
                 question: "Neden?".into(),
                 reply: CoachReply::Answer("Gramer zayıf.".into()),
             }],
@@ -3024,13 +3123,13 @@ mod tests {
     #[test]
     fn coach_chat_follows_the_newest_reply_until_scrolled_to_the_top() {
         let (_root, mut app) = app_with_subject();
-        app.tab = super::super::app::DENEME_TAB;
+        app.tab = crate::app::DENEME_TAB;
         let breakdown: String = (1..=60).map(|i| format!("Döküm satırı {i:02}\n")).collect();
         app.deneme_chat = Some(DenemeChat {
             session: 1,
             label: "Deneme 1: 1/80 doğru".into(),
             breakdown,
-            turns: vec![super::super::app::DenemeTurn {
+            turns: vec![crate::app::DenemeTurn {
                 question: "Neden?".into(),
                 reply: CoachReply::Answer("Gramer zayıf.".into()),
             }],
@@ -3192,7 +3291,7 @@ mod tests {
 
         app.plan_chat = Some(PlanChat {
             subject: "Ders".into(),
-            turns: vec![super::super::app::DenemeTurn {
+            turns: vec![crate::app::DenemeTurn {
                 question: String::new(),
                 reply: CoachReply::Answer("Hedef tarihiniz nedir?".into()),
             }],
@@ -3246,8 +3345,10 @@ mod tests {
         app.key(press(KeyCode::Tab)).unwrap(); // 1: provider
         app.key(press(KeyCode::Tab)).unwrap(); // 2: model
         app.key(press(KeyCode::Tab)).unwrap(); // 3: effort
-        app.key(press(KeyCode::Tab)).unwrap(); // 4: base_url
-        app.key(press(KeyCode::Tab)).unwrap(); // 5: gemini_key
+        app.key(press(KeyCode::Tab)).unwrap(); // 4: translate_model
+        app.key(press(KeyCode::Tab)).unwrap(); // 5: translate_effort
+        app.key(press(KeyCode::Tab)).unwrap(); // 6: base_url
+        app.key(press(KeyCode::Tab)).unwrap(); // 7: gemini_key
         for ch in "sk-super-secret-xyz999".chars() {
             app.key(press(KeyCode::Char(ch))).unwrap();
         }

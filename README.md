@@ -20,7 +20,7 @@
 
 ## Features
 
-- **Terminal TUI & Telegram Bot**: Study locally in a 6-tab keyboard-driven terminal UI (`Ask`, `Quiz`, `Review`, `Stats`, `Today`, `Exams`) or remotely via Telegram using the same SQLite database (`data/studia.db`).
+- **Terminal TUI, Desktop GUI & Telegram Bot**: Study locally in a keyboard-driven terminal UI, launch the optional native GPU-accelerated **GPUI Kit Desktop Studio** (`--features gui` → `studia gui`), or study remotely via Telegram (`studia listen`), all backed by `data/studia.db`.
 - **Live Bilingual Experience (`en` / `tr`)**: Auto-detects OS language (`--lang > stored > STUDIA_LANG > OS locale > en`), switchable live with `F4` in the TUI or `/lang tr|en` in Telegram/TUI.
 - **Course-Agnostic Design**: Drop notes under `resources/<course>/` and optionally customize persona, mock exam question counts/categories/rules, and multi-day study plans in `course.json`.
 - **Flexible AI Backends**: Works with Gemini HTTP API, OpenAI (or Ollama / any OpenAI-compatible endpoint via `STUDIA_AI_BASE_URL`), AI CLIs (`agy`, `claude`, `codex`), or custom command templates (`STUDIA_AI_PROVIDER=custom`).
@@ -34,8 +34,10 @@ flowchart LR
   Notes["resources/course/\npdf · docx · md · txt · course.json"] --> Indexer["Local Indexer"]
   Indexer --> DB[("SQLite (data/studia.db)\nLeitner 1-5 · Plans · History")]
   DB <--> TUI["Terminal TUI (ratatui)"]
+  DB <--> GUI["Desktop Studio (gpui-kit)\ncargo run --features gui -- gui"]
   DB <--> Bot["Telegram Bot (studia listen)"]
   TUI <--> AI["AI Backends\nGemini · OpenAI/Ollama · CLIs · Custom"]
+  GUI <--> AI
   Bot <--> AI
   DB --> Anki["Anki Decks (anki/*.txt)"]
 ```
@@ -71,12 +73,14 @@ cargo build --release --locked
    cp examples/general-course/course.json resources/Calculus/course.json
    ```
 
-3. Run offline diagnostics, index sources, and launch the TUI:
+3. Run offline diagnostics, index sources, and launch the TUI (or optional GPUI Kit desktop studio):
 
    ```bash
    cargo run --release -- doctor
    cargo run --release -- index
    cargo run --release
+   # Optional native GPU-accelerated desktop studio:
+   cargo run --release --features gui -- gui
    ```
 
 ## AI Backend Configuration
@@ -86,7 +90,7 @@ cargo build --release --locked
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `STUDIA_AI_PROVIDER` | `auto`, `gemini`, `openai`, `agy`, `claude`, `codex`, `custom` | `auto` |
+| `STUDIA_AI_PROVIDER` | `auto`, `gemini`, `openai`, `agy`, `claude`, `codex`, `custom`, `notebooklm` | `auto` |
 | `STUDIA_AI_MODEL` | Optional model override | Provider default |
 | `STUDIA_AI_EFFORT` | Optional reasoning effort (`minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`) | Provider default |
 | `STUDIA_AI_BASE_URL` | Custom API endpoint (e.g., `http://localhost:11434/v1` for Ollama) | Provider default |
@@ -97,6 +101,24 @@ cargo build --release --locked
 | `STUDIA_LANG` | Startup UI/prompt language (`en` \| `tr`) | Auto-detected |
 
 When `STUDIA_AI_PROVIDER=auto`, the order checked is: `GEMINI_API_KEY` → `OPENAI_API_KEY` → `agy` → `claude` → `codex` in `PATH`.
+
+## NotebookLM
+
+Install the [community NotebookLM MCP server](https://github.com/jacob-bd/gemini-notebook-mcp-cli) and run `nlm login` using your Google account. In Studia, select **NotebookLM** in AI Settings, check the profile with **Test Connection**, and save. You can also set `STUDIA_AI_PROVIDER=notebooklm` in `.env`. An executable in PATH is detected automatically. For a preconfigured local HTTP server, set its loopback MCP URL and configure its file and download directories for the same filesystem.
+
+From the workspace directory, select an existing notebook or create one, then preview and apply the source upload.
+
+```sh
+studia notebooklm list
+studia notebooklm bind "Mathematics" "<notebook-id>"
+studia notebooklm sync "Mathematics"
+studia notebooklm sync "Mathematics" --apply
+studia notebooklm auto "Mathematics" on
+```
+
+In desktop **AI Settings → Course notebook → Load Notebooks**, link an existing notebook to the active course or create one. The GUI also lets you preview and upload course files. In the TUI, use F5 for settings, Ctrl+L to load notebooks, the arrow keys to choose a notebook and Enter to link it. Use `/notebooklm sync` to preview files and `/notebooklm sync --apply` to upload them.
+
+**Plan**, **Quiz**, **Cards**, **Exams**, **Coach**, and **Ask** use the selected course notebook. In Plan, describe your goal, review the draft, and save it. Use `/notebooklm studio` for quiz and card imports, reports, and audio output. In Telegram, `/notebooklm` shows the course connection. Uploaded files go to your Google account. Local review schedules, scores, and prior study content are stored in Studia. [MCP settings](.env.example)
 
 ## Telegram Bot Setup
 
@@ -135,10 +157,12 @@ Ready-to-use, copyright-free templates are included in:
 ### CLI Usage
 
 ```text
-studia [--root <dir>] [--lang tr|en] [tui|listen|index|doctor]
+studia [--root <dir>] [--lang tr|en] [tui|gui|listen|index|doctor]
 studia --help | -h
 studia --version | -V
 ```
+
+*(Note: `gui` requires building with `--features gui`; default builds stay lean and headless-safe.)*
 
 ### TUI Shortcuts
 

@@ -1,4 +1,4 @@
-use super::modals::{AiSettingsModal, Modal, PlanEditModal, PlanEditPrompt, TASK_CMD_KINDS};
+use crate::modals::{AiSettingsModal, Modal, PlanEditModal, PlanEditPrompt, TASK_CMD_KINDS};
 use crate::{
     Result, ai,
     bot::{self, JobKind, JobResult, Session, SessionSnapshot},
@@ -115,7 +115,7 @@ impl AnkiSession {
 pub enum CoachReply {
     Waiting,
     Answer(String),
-    Failed(&'static str),
+    Failed(String),
 }
 
 /// Koç sohbetinde bir tur: öğrencinin sorusu (boşsa ilk değerlendirme) ve koçun yanıtı.
@@ -193,6 +193,11 @@ enum Work {
         source_text: String,
     },
     Index,
+    NotebookLm,
+    NotebookLmSettings {
+        subject: String,
+        action: crate::modals::NotebookLmCourseAction,
+    },
     /// Koçun adım seçimi; sonucu `coach::parse` ile doğrulanır.
     Coach {
         snapshot: coach::Snapshot,
@@ -322,9 +327,41 @@ fn ignored_key(key: &KeyEvent, lang: Lang) -> String {
 }
 
 /// Gerçek yapay zekâ çağrısı; iş parçacığında çalışır. Testler yerine sahte bir yanıt verebilir.
-fn ai_generate(root: &Path) -> impl FnOnce(String, String) -> Result<String> + Send + 'static {
+fn ai_generate(
+    root: &Path,
+    subject: Option<String>,
+    lang: Lang,
+) -> impl FnOnce(String, String) -> Result<String> + Send + 'static {
     let root = root.to_path_buf();
-    move |prompt, schema| ai::generate(&root, &prompt, &schema)
+    move |prompt, schema| {
+        ai::generate_for_course(
+            &root,
+            subject.as_deref().unwrap_or_default(),
+            lang,
+            &prompt,
+            &schema,
+            false,
+        )
+    }
+}
+
+/// Çeviri istekleri için yapay zekâ çağrısı (varsayılan: Agy/Gemini üzerinde `gemini-4-hydrogen` + `low`).
+fn ai_translate_generate(
+    root: &Path,
+    subject: Option<String>,
+    lang: Lang,
+) -> impl FnOnce(String, String) -> Result<String> + Send + 'static {
+    let root = root.to_path_buf();
+    move |prompt, schema| {
+        ai::generate_for_course(
+            &root,
+            subject.as_deref().unwrap_or_default(),
+            lang,
+            &prompt,
+            &schema,
+            true,
+        )
+    }
 }
 
 /// Tamamlanmış son 6 sohbet turunu `(user, assistant)` çiftleri olarak döndürür.
@@ -463,6 +500,10 @@ pub struct App {
     pub lesson_show_translated: bool,
     /// Açık modal pencere (Plan oluşturucu, Plan düzenleyici, AI/Model ayarları).
     pub modal: Option<Modal>,
+    /// CLI üzerinden canlı keşfedilen model listeleri önbelleği (ör. `agy models`).
+    discovered_models: std::collections::BTreeMap<config::AiProvider, Vec<String>>,
+    /// Arka planda çalışan canlı CLI model keşfi kanalı (`self.pending`'i bloklamaz).
+    model_fetch_rx: Option<Receiver<(config::AiProvider, Result<Vec<String>>)>>,
     /// Başlık çubuğundaki etkin sağlayıcı/model etiketi.
     pub ai_badge: String,
     /// Aktif dersin FSRS kart istatistikleri.
@@ -611,6 +652,8 @@ impl App {
             lesson_translated: None,
             lesson_show_translated: false,
             modal: None,
+            discovered_models: std::collections::BTreeMap::new(),
+            model_fetch_rx: None,
             ai_badge,
             anki_stats: FlashcardStats::default(),
             anki_tags: vec![],
@@ -697,6 +740,15 @@ impl App {
             })
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn needs_notebooklm_binding(&self) -> bool {
+        ai::notebooklm_selected(&self.root)
+            && self.subject().is_ok_and(|subject| {
+                crate::notebooklm::course_notebook(&self.store, &subject)
+                    .is_ok_and(|notebook| notebook.is_none())
+            })
+    }
+
     pub fn spinner(&self) -> Option<String> {
         self.pending.as_ref().map(|pending| {
             let elapsed = pending.started.elapsed();
@@ -708,6 +760,7 @@ impl App {
                         .pick("Kaynaklar indeksleniyor", "Indexing sources"),
                     false,
                 ),
+                Work::NotebookLm | Work::NotebookLmSettings { .. } => ("NotebookLM", false),
                 Work::Coach { .. } => (
                     self.lang.pick(
                         "Koç bir sonraki adımı seçiyor",
@@ -761,7 +814,7 @@ impl App {
 
     /// Bekleyen AI işini iptal eder. Sonuç kaydedilmez; arka plan iş parçacığı kendi kendine biter.
     /// Dizinleme yarıda bırakılmaz, çünkü veritabanını yazmaya devam eder.
-    fn cancel_pending(&mut self) -> Result<()> {
+    pub(crate) fn cancel_pending(&mut self) -> Result<()> {
         match self.pending.as_ref().map(|pending| &pending.work) {
             Some(Work::Ai { kind, .. }) => {
                 if matches!(kind, JobKind::PlanChat { .. })
@@ -804,7 +857,7 @@ impl App {
                     )
                     .into();
             }
-            Some(Work::Index) => {
+            Some(Work::Index | Work::NotebookLm | Work::NotebookLmSettings { .. }) => {
                 self.status = self
                     .lang
                     .pick(
@@ -819,7 +872,10 @@ impl App {
     }
 
     fn begin_ai(&mut self, kind: JobKind) -> Result<()> {
-        self.begin_ai_with(kind, ai_generate(&self.root))
+        self.begin_ai_with(
+            kind,
+            ai_generate(&self.root, self.subject().ok(), self.lang),
+        )
     }
 
     /// Plan görevi için AI işi: görev, içerik kaydedilince işaretlenir (bkz. `poll_pending`).
@@ -873,9 +929,22 @@ impl App {
         Ok(())
     }
 
-    fn begin_ai_test(&mut self, cfg: config::AiConfig) -> Result<()> {
+    fn begin_ai_test(
+        &mut self,
+        cfg: config::AiConfig,
+        options: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
         let root = self.root.clone();
-        self.begin_ai_test_with(move || ai::test_connection_with_config(&root, &cfg))
+        let lang = self.lang;
+        self.begin_ai_test_with(move || {
+            if cfg.provider == config::AiProvider::NotebookLm {
+                let started = Instant::now();
+                let info = crate::notebooklm::status(&root, lang, options)?;
+                Ok((cfg.provider, info, started.elapsed().as_millis()))
+            } else {
+                ai::test_connection_with_config(&root, &cfg)
+            }
+        })
     }
 
     fn begin_ai_test_with(
@@ -924,7 +993,7 @@ impl App {
         Ok(())
     }
 
-    fn open_plan_edit_modal(&mut self) -> Result<()> {
+    pub(crate) fn open_plan_edit_modal(&mut self) -> Result<()> {
         self.subject()?;
         self.editing = None;
         self.modal = Some(Modal::PlanEdit(PlanEditModal::from_plan(
@@ -934,15 +1003,55 @@ impl App {
         Ok(())
     }
 
-    fn open_ai_settings_modal(&mut self) -> Result<()> {
+    pub(crate) fn open_ai_settings_modal(&mut self) -> Result<()> {
         self.editing = None;
         let cfg = config::load_ai_config(&self.root)?;
-        self.modal = Some(Modal::AiSettings(Box::new(AiSettingsModal::load(
-            cfg,
-            self.lang,
-            self.native_lang.clone(),
-        ))));
+        let mut modal = AiSettingsModal::load(cfg, self.lang, self.native_lang.clone());
+        modal.notebooklm_settings = crate::notebooklm::settings(&self.root);
+        if let Ok(subject) = self.subject() {
+            modal.notebooklm_course = Some(crate::modals::NotebookLmCourseSettings {
+                linked: crate::notebooklm::course_notebook(&self.store, &subject)?,
+                subject,
+                notebooks: Vec::new(),
+                feedback: None,
+                previewed: false,
+                selected: 0,
+            });
+        }
+        modal.discovered_models = self.discovered_models.clone();
+        modal.models_loading = self.model_fetch_rx.is_some();
+        self.modal = Some(Modal::AiSettings(Box::new(modal)));
+        #[cfg(not(test))]
+        if !self
+            .discovered_models
+            .contains_key(&config::AiProvider::Agy)
+            && self.model_fetch_rx.is_none()
+            && config::find_cli_in_path("agy").is_some()
+        {
+            self.trigger_refresh_cli_models();
+        }
         Ok(())
+    }
+
+    pub(crate) fn trigger_refresh_cli_models(&mut self) {
+        if self.model_fetch_rx.is_some() {
+            return;
+        }
+        let provider = config::AiProvider::Agy;
+        let (tx, rx) = mpsc::channel();
+        if thread::Builder::new()
+            .name("studia-fetch-models".into())
+            .spawn(move || {
+                let res = ai::fetch_cli_models(provider);
+                let _ = tx.send((provider, res));
+            })
+            .is_ok()
+        {
+            self.model_fetch_rx = Some(rx);
+            if let Some(Modal::AiSettings(m)) = self.modal.as_mut() {
+                m.models_loading = true;
+            }
+        }
     }
 
     fn clear_feedback_state(&mut self) {
@@ -1056,8 +1165,8 @@ impl App {
         )
     }
 
-    fn toggle_translate_feedback(&mut self) -> Result<()> {
-        let generate = ai_generate(&self.root);
+    pub(crate) fn toggle_translate_feedback(&mut self) -> Result<()> {
+        let generate = ai_translate_generate(&self.root, self.subject().ok(), self.lang);
         self.toggle_translate_feedback_with(generate)
     }
 
@@ -1086,8 +1195,8 @@ impl App {
         self.begin_translate_with(TranslateTarget::Lesson { subject, topic }, lesson, generate)
     }
 
-    fn toggle_translate_lesson(&mut self) -> Result<()> {
-        let generate = ai_generate(&self.root);
+    pub(crate) fn toggle_translate_lesson(&mut self) -> Result<()> {
+        let generate = ai_translate_generate(&self.root, self.subject().ok(), self.lang);
         self.toggle_translate_lesson_with(generate)
     }
 
@@ -1167,11 +1276,10 @@ impl App {
     }
 
     fn begin_coach(&mut self) -> Result<()> {
-        let root = self.root.clone();
-        self.begin_coach_with(move |prompt, schema| ai::generate(&root, &prompt, &schema))
+        self.begin_coach_with(ai_generate(&self.root, self.subject().ok(), self.lang))
     }
 
-    fn accept_plan_proposal(&mut self) -> Result<()> {
+    pub(crate) fn accept_plan_proposal(&mut self) -> Result<()> {
         let Some(proposal) = self.plan_proposal.take() else {
             return Ok(());
         };
@@ -1199,7 +1307,7 @@ impl App {
         self.refresh()
     }
 
-    fn reject_plan_proposal(&mut self) -> Result<()> {
+    pub(crate) fn reject_plan_proposal(&mut self) -> Result<()> {
         let Some(proposal) = self.plan_proposal.take() else {
             return Ok(());
         };
@@ -1275,7 +1383,7 @@ impl App {
     }
 
     /// F3: koç açıksa kapatır, değilse açar (beklemedeyken de sürdürür).
-    fn toggle_coach(&mut self) -> Result<()> {
+    pub(crate) fn toggle_coach(&mut self) -> Result<()> {
         let next = if self.coach_mode == CoachMode::On {
             CoachMode::Off
         } else {
@@ -1301,7 +1409,7 @@ impl App {
         Ok(())
     }
 
-    fn toggle_lang(&mut self) -> Result<()> {
+    pub(crate) fn toggle_lang(&mut self) -> Result<()> {
         let next = match self.lang {
             Lang::Tr => Lang::En,
             Lang::En => Lang::Tr,
@@ -1329,7 +1437,7 @@ impl App {
         }
     }
 
-    fn begin_index(&mut self) -> Result<()> {
+    pub(crate) fn begin_index(&mut self) -> Result<()> {
         if self.pending.is_some() {
             self.status = self
                 .lang
@@ -1342,15 +1450,22 @@ impl App {
         }
         let root = self.root.clone();
         let lang = self.lang;
+        let subject = self.subject().ok();
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new()
             .name("studia-tui-index".into())
             .spawn(move || {
-                let _ = sender.send(sources::index(&root, true).map(|count| {
-                    format!(
+                let _ = sender.send(sources::index(&root, true).and_then(|count| {
+                    let output = format!(
                         "{count} {}",
                         lang.pick("dosya güncellendi.", "file(s) updated.")
-                    )
+                    );
+                    if let Some(subject) = subject
+                        && crate::notebooklm::sync_after_index(&root, &subject, lang)?.is_some()
+                    {
+                        return Ok(format!("{output} · NotebookLM ✓"));
+                    }
+                    Ok(output)
                 }));
             })?;
         self.pending = Some(Pending {
@@ -1363,6 +1478,31 @@ impl App {
 
     pub fn poll(&mut self) -> Result<()> {
         self.check_listener_child();
+        if let Some(rx) = self.model_fetch_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((provider, res)) => {
+                    self.model_fetch_rx = None;
+                    if let Ok(models) = res
+                        && !models.is_empty()
+                    {
+                        self.discovered_models.insert(provider, models.clone());
+                        if let Some(Modal::AiSettings(m)) = self.modal.as_mut() {
+                            m.discovered_models.insert(provider, models);
+                            m.models_loading = false;
+                        }
+                    } else if let Some(Modal::AiSettings(m)) = self.modal.as_mut() {
+                        m.models_loading = false;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.model_fetch_rx = None;
+                    if let Some(Modal::AiSettings(m)) = self.modal.as_mut() {
+                        m.models_loading = false;
+                    }
+                }
+            }
+        }
         let poll_state = self
             .pending
             .as_ref()
@@ -1479,10 +1619,10 @@ impl App {
                 Ok(raw) => {
                     match bot::save_job_in(&mut self.store, subject, kind, &raw, self.lang) {
                         Ok(JobResult::Answer(answer)) => CoachReply::Answer(answer),
-                        _ => CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
+                        _ => CoachReply::Failed(bot::failure_text_in(kind, self.lang).into()),
                     }
                 }
-                Err(_) => CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
+                Err(err) => self.ai_chat_failure(kind, &err),
             };
             self.finish_deneme_chat(*session, reply);
             return self.refresh();
@@ -1494,10 +1634,10 @@ impl App {
                 Ok(raw) => {
                     match bot::save_job_in(&mut self.store, subject, kind, &raw, self.lang) {
                         Ok(JobResult::Answer(answer)) => CoachReply::Answer(answer),
-                        _ => CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
+                        _ => CoachReply::Failed(bot::failure_text_in(kind, self.lang).into()),
                     }
                 }
-                Err(_) => CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
+                Err(err) => self.ai_chat_failure(kind, &err),
             };
             self.finish_lesson_chat(subject, topic, reply)?;
             return self.refresh();
@@ -1517,16 +1657,12 @@ impl App {
                         }
                         _ => self.finish_plan_chat(
                             subject,
-                            CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
+                            CoachReply::Failed(bot::failure_text_in(kind, self.lang).into()),
                             None,
                         ),
                     }
                 }
-                Err(_) => self.finish_plan_chat(
-                    subject,
-                    CoachReply::Failed(bot::failure_text_in(kind, self.lang)),
-                    None,
-                ),
+                Err(err) => self.finish_plan_chat(subject, self.ai_chat_failure(kind, &err), None),
             }
             return self.refresh();
         }
@@ -1605,10 +1741,49 @@ impl App {
             }
             return Ok(());
         }
+        if let Work::NotebookLmSettings { subject, action } = &pending.work {
+            use crate::modals::NotebookLmCourseAction::*;
+            if let Some(Modal::AiSettings(modal)) = self.modal.as_mut()
+                && let Some(course) = modal
+                    .notebooklm_course
+                    .as_mut()
+                    .filter(|course| &course.subject == subject)
+            {
+                course.previewed = false;
+                match result {
+                    Ok(raw) if matches!(action, List) => {
+                        course.notebooks = serde_json::from_str(&raw)?;
+                        course.selected = 0;
+                        if !course.notebooks.is_empty()
+                            && modal.field == crate::notebooklm::SETTINGS.len() + 2
+                        {
+                            modal.field += 1;
+                        }
+                        course.feedback = course.notebooks.is_empty().then(|| {
+                            self.lang
+                                .pick("Kayıtlı defter yok.", "No notebooks found.")
+                                .into()
+                        });
+                    }
+                    Ok(raw) => {
+                        course.linked = crate::notebooklm::course_notebook(&self.store, subject)?;
+                        course.previewed = matches!(action, Preview);
+                        course.feedback = Some(raw);
+                    }
+                    Err(err) => course.feedback = Some(config::redact_error(&self.root, &err)),
+                }
+            }
+            return Ok(());
+        }
         let raw = result?;
         match pending.work {
             Work::Index => self.status = format!("✓ {raw}"),
-            Work::Coach { .. } | Work::PlanAdapt { .. } | Work::TestAi | Work::Translate { .. } => {
+            Work::NotebookLm => self.show(&raw),
+            Work::Coach { .. }
+            | Work::PlanAdapt { .. }
+            | Work::TestAi
+            | Work::Translate { .. }
+            | Work::NotebookLmSettings { .. } => {
                 unreachable!()
             }
             Work::Ai { subject, kind } => {
@@ -2000,7 +2175,7 @@ impl App {
     }
 
     /// Dinleyici çalışmıyorsa `studia listen` olarak başlatır; çalışıyorsa ve TUI başlatmışsa durdurur.
-    fn toggle_listener(&mut self) -> Result<()> {
+    pub(crate) fn toggle_listener(&mut self) -> Result<()> {
         if let Some(child) = self.listener_child.as_mut() {
             if child.try_wait()?.is_none() {
                 child.kill()?;
@@ -2075,7 +2250,7 @@ impl App {
     }
 
     /// Sor yanıtının konusundan beş soruluk quiz üretir (Ctrl+Q).
-    fn quiz_from_answer(&mut self) -> Result<()> {
+    pub(crate) fn quiz_from_answer(&mut self) -> Result<()> {
         let Some(question) = self.answer_question.clone() else {
             self.status = self
                 .lang
@@ -2103,7 +2278,7 @@ impl App {
     }
 
     /// Son quizde yanlış cevaplanan soruları yeniden başlatır (w).
-    fn retry_wrong(&mut self) -> Result<()> {
+    pub(crate) fn retry_wrong(&mut self) -> Result<()> {
         if self.last_wrong.is_empty() {
             self.status = self
                 .lang
@@ -2125,7 +2300,7 @@ impl App {
     }
 
     /// Plan henüz başlamadıysa bugünden başlatır (b). Plan zaten aktifse bugüne döner.
-    fn plan_start(&mut self) -> Result<()> {
+    pub(crate) fn plan_start(&mut self) -> Result<()> {
         if self.course.plan.is_empty() {
             self.status = self
                 .lang
@@ -2627,6 +2802,7 @@ impl App {
     pub(crate) fn command(&mut self, name: &str, args: &str) -> Result<()> {
         let name = name.strip_prefix('/').unwrap_or(name);
         match name {
+            "notebooklm" => return self.begin_notebooklm_command(args),
             "yardim" | "start" | "help" => self.help = true,
             "lang" => match Lang::parse(args) {
                 Some(new_lang) => {
@@ -2697,7 +2873,11 @@ impl App {
                     .unwrap_or((args.trim(), ""));
                 if matches!(sub, "olustur" | "create" | "generate" | "uret") {
                     if rest.trim().is_empty() {
-                        self.open_plan_studio(ai_generate(&self.root))?;
+                        self.open_plan_studio(ai_generate(
+                            &self.root,
+                            self.subject().ok(),
+                            self.lang,
+                        ))?;
                     } else {
                         let (days, tasks_per_day, focus) = bot::parse_plan_create_args(
                             rest,
@@ -2867,6 +3047,39 @@ impl App {
                     .into();
             }
         }
+        Ok(())
+    }
+
+    fn begin_notebooklm_command(&mut self, args: &str) -> Result<()> {
+        if !self.free() {
+            return Ok(());
+        }
+        let subject = self.subject().ok();
+        let root = self.root.clone();
+        let lang = self.lang;
+        let args = args.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("studia-notebooklm".into())
+            .spawn(move || {
+                let words = args.split_whitespace().collect::<Vec<_>>();
+                let words = if words.first() == Some(&"create") {
+                    vec!["create", args.trim_start_matches("create").trim()]
+                } else {
+                    words
+                };
+                let _ = sender.send(crate::notebooklm::command(
+                    &root,
+                    subject.as_deref(),
+                    &words,
+                    lang,
+                ));
+            })?;
+        self.pending = Some(Pending {
+            work: Work::NotebookLm,
+            receiver,
+            started: Instant::now(),
+        });
         Ok(())
     }
 
@@ -3098,7 +3311,7 @@ impl App {
     }
 
     /// Oturumu erken bitirir (Esc ve `/iptal`). Yarıda kesmek koçu duraklatır; F3 devam ettirir.
-    fn end_session_early(&mut self) -> Result<()> {
+    pub(crate) fn end_session_early(&mut self) -> Result<()> {
         let interrupted = self.session.is_some() && self.coach_mode == CoachMode::On;
         self.input.clear();
         self.close_session()?;
@@ -3148,9 +3361,15 @@ impl App {
                 self.input.clear();
                 self.editing = None;
             }
-            Input::DenemeChat => self.send_deneme_chat(ai_generate(&self.root))?,
-            Input::LessonChat => self.send_lesson_chat(ai_generate(&self.root))?,
-            Input::PlanChat => self.send_plan_chat(ai_generate(&self.root))?,
+            Input::DenemeChat => {
+                self.send_deneme_chat(ai_generate(&self.root, self.subject().ok(), self.lang))?
+            }
+            Input::LessonChat => {
+                self.send_lesson_chat(ai_generate(&self.root, self.subject().ok(), self.lang))?
+            }
+            Input::PlanChat => {
+                self.send_plan_chat(ai_generate(&self.root, self.subject().ok(), self.lang))?
+            }
             Input::FlashcardTopic => {
                 let text = self.input.trim().to_string();
                 self.input.clear();
@@ -3165,7 +3384,7 @@ impl App {
     }
 
     /// Sekme değiştirir. Denemeler sekmesi her açılışta güncel listeyi, liste görünümünü gösterir.
-    fn select_tab(&mut self, tab: usize) -> Result<()> {
+    pub(crate) fn select_tab(&mut self, tab: usize) -> Result<()> {
         self.tab = tab;
         self.scroll = 0;
         if tab == DENEME_TAB {
@@ -3215,7 +3434,7 @@ impl App {
         Ok(())
     }
 
-    fn start_anki_review(&mut self) -> Result<()> {
+    pub(crate) fn start_anki_review(&mut self) -> Result<()> {
         let subject = self.subject()?;
         let tag = self.selected_anki_tag();
         let queue = self.store.due_flashcards_queue(
@@ -3257,7 +3476,7 @@ impl App {
         Ok(())
     }
 
-    fn rate_anki_card(&mut self, rating: BinaryRating) -> Result<()> {
+    pub(crate) fn rate_anki_card(&mut self, rating: BinaryRating) -> Result<()> {
         let Some(mut session) = self.anki_session.take() else {
             return Ok(());
         };
@@ -3307,7 +3526,7 @@ impl App {
         self.refresh()
     }
 
-    fn repair_current_leech(&mut self) -> Result<()> {
+    pub(crate) fn repair_current_leech(&mut self) -> Result<()> {
         let Some(card) = self
             .anki_session
             .as_ref()
@@ -3320,7 +3539,7 @@ impl App {
         self.begin_ai(JobKind::RepairLeech { card_id: card.id })
     }
 
-    fn export_anki_cards(&mut self) -> Result<()> {
+    pub(crate) fn export_anki_cards(&mut self) -> Result<()> {
         let subject = self.subject()?;
         let tag = self.selected_anki_tag();
         let cards = self.store.active_flashcards(&subject, tag.as_deref())?;
@@ -3352,7 +3571,7 @@ impl App {
         Ok(())
     }
 
-    fn approve_incubation(&mut self) -> Result<()> {
+    pub(crate) fn approve_incubation(&mut self) -> Result<()> {
         let Some(card) = self.anki_incubation.get(self.anki_inc_idx).cloned() else {
             return Ok(());
         };
@@ -3367,7 +3586,7 @@ impl App {
         self.refresh()
     }
 
-    fn reject_incubation(&mut self) -> Result<()> {
+    pub(crate) fn reject_incubation(&mut self) -> Result<()> {
         let Some(card) = self.anki_incubation.get(self.anki_inc_idx).cloned() else {
             return Ok(());
         };
@@ -3379,7 +3598,7 @@ impl App {
         self.refresh()
     }
 
-    fn trigger_cuotiben_quiz(&mut self) -> Result<()> {
+    pub(crate) fn trigger_cuotiben_quiz(&mut self) -> Result<()> {
         let Some((question_id, chosen)) = self.last_wrong_choice else {
             return Ok(());
         };
@@ -3389,7 +3608,7 @@ impl App {
         })
     }
 
-    fn trigger_cuotiben_deneme(&mut self) -> Result<()> {
+    pub(crate) fn trigger_cuotiben_deneme(&mut self) -> Result<()> {
         let Some(wrong) = self
             .deneme_chat
             .as_ref()
@@ -3893,7 +4112,7 @@ impl App {
         );
     }
 
-    fn step_draft_day(&mut self, delta: isize) {
+    pub(crate) fn step_draft_day(&mut self, delta: isize) {
         let Some(chat) = self.plan_chat.as_mut() else {
             return;
         };
@@ -3904,7 +4123,7 @@ impl App {
         chat.draft_day = (chat.draft_day as isize + delta).rem_euclid(len) as usize;
     }
 
-    fn apply_plan_draft(&mut self) -> Result<()> {
+    pub(crate) fn apply_plan_draft(&mut self) -> Result<()> {
         if self.pending.is_some() {
             self.status = self
                 .lang
@@ -4097,7 +4316,11 @@ impl App {
                     }
                 }
                 KeyCode::Char('n') if control && input == Input::PlanChat => {
-                    self.reset_plan_studio(ai_generate(&self.root))?;
+                    self.reset_plan_studio(ai_generate(
+                        &self.root,
+                        self.subject().ok(),
+                        self.lang,
+                    ))?;
                 }
                 KeyCode::Char('f') if control && input == Input::DenemeChat => {
                     self.trigger_cuotiben_deneme()?;
@@ -4127,12 +4350,14 @@ impl App {
                     self.editing = None;
                     self.select_tab((self.tab + TABS.len() - 1) % TABS.len())?;
                 }
-                KeyCode::Tab if input == Input::DenemeChat => {
-                    self.step_wrong(true, ai_generate(&self.root))?
-                }
-                KeyCode::BackTab if input == Input::DenemeChat => {
-                    self.step_wrong(false, ai_generate(&self.root))?
-                }
+                KeyCode::Tab if input == Input::DenemeChat => self.step_wrong(
+                    true,
+                    ai_generate(&self.root, self.subject().ok(), self.lang),
+                )?,
+                KeyCode::BackTab if input == Input::DenemeChat => self.step_wrong(
+                    false,
+                    ai_generate(&self.root, self.subject().ok(), self.lang),
+                )?,
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
                 _ => {}
@@ -4186,34 +4411,14 @@ impl App {
             && self.feedback.is_none()
             && self.lesson.is_none()
             && let Some(choice) = choice
-            && let Some(session) = self.session.as_mut()
-            && session
-                .questions
-                .get(session.position)
-                .is_some_and(|question| choice < question.value.choices.len())
+            && self.session.as_ref().is_some_and(|session| {
+                session
+                    .questions
+                    .get(session.position)
+                    .is_some_and(|question| choice < question.value.choices.len())
+            })
         {
-            let current_q = session.questions.get(session.position).cloned();
-            let is_exam = session.is_exam;
-            let feedback = session.answer_in(&mut self.store, choice, self.lang)?;
-            self.last_wrong_choice = current_q
-                .as_ref()
-                .filter(|q| choice != q.value.answer_index)
-                .map(|q| (q.id, choice));
-            self.feedback_translation = if !is_exam {
-                current_q.map(|q| FeedbackTranslation {
-                    question_id: q.id,
-                    explanation: q.value.explanation,
-                    translated: None,
-                    show: false,
-                })
-            } else {
-                None
-            };
-            self.feedback = Some(feedback);
-            self.scroll = 0;
-            self.persist_active_session()?;
-            self.refresh()?;
-            return Ok(());
+            return self.answer_current_question(choice);
         }
         if self.tab == self.session_tab
             && self.feedback.is_some()
@@ -4434,35 +4639,12 @@ impl App {
             }
             KeyCode::Up | KeyCode::Down if !self.subjects.is_empty() => {
                 let len = self.subjects.len();
-                self.selected = if key.code == KeyCode::Down {
+                let next = if key.code == KeyCode::Down {
                     (self.selected + 1) % len
                 } else {
                     (self.selected + len - 1) % len
                 };
-                self.store
-                    .set_state("active_subject", &self.subjects[self.selected].name)?;
-                self.input.clear();
-                self.scroll = 0;
-                self.plan_view_day = None;
-                self.task_selected = 0;
-                self.coach_step = None;
-                self.coach_ready = None;
-                self.plan_proposal = None;
-                self.deneme_chat = None;
-                self.plan_chat = None;
-                if self.lesson.is_some() {
-                    self.close_session()?;
-                } else {
-                    self.clear_lesson_state();
-                }
-                self.anki_session = None;
-                self.anki_tag_idx = 0;
-                self.anki_inc_idx = 0;
-                self.anki_view = AnkiView::Overview;
-                if self.session.is_some() {
-                    self.persist_active_session()?;
-                }
-                self.refresh()?;
+                self.select_subject_by_index(next)?;
             }
             KeyCode::Char('r') => self.begin_index()?,
             KeyCode::Char('n') if self.tab == 1 => {
@@ -4491,7 +4673,7 @@ impl App {
             KeyCode::Char('g')
                 if self.tab == 4 && self.session.is_none() && self.lesson.is_none() =>
             {
-                self.open_plan_studio(ai_generate(&self.root))?
+                self.open_plan_studio(ai_generate(&self.root, self.subject().ok(), self.lang))?
             }
             KeyCode::Char('e')
                 if (self.tab == 4 && self.session.is_none() && self.lesson.is_none())
@@ -4500,15 +4682,15 @@ impl App {
                 self.open_plan_edit_modal()?
             }
             KeyCode::Char('n') if self.tab == PLAN_TAB => {
-                self.open_plan_studio(ai_generate(&self.root))?
+                self.open_plan_studio(ai_generate(&self.root, self.subject().ok(), self.lang))?
             }
             KeyCode::Enter if matches!(self.tab, 1 | 2) => self.quiz_enter()?,
             KeyCode::Enter if self.tab == 4 => self.plan_enter()?,
             KeyCode::Enter if self.tab == PLAN_TAB => {
-                self.open_plan_studio(ai_generate(&self.root))?
+                self.open_plan_studio(ai_generate(&self.root, self.subject().ok(), self.lang))?
             }
             KeyCode::Enter if self.tab == DENEME_TAB => {
-                self.open_deneme_chat(ai_generate(&self.root))?
+                self.open_deneme_chat(ai_generate(&self.root, self.subject().ok(), self.lang))?
             }
             KeyCode::Char('d') if self.tab == DENEME_TAB => self.ask_deneme_delete(),
             KeyCode::Esc => self.end_session_early()?,
@@ -4828,7 +5010,7 @@ impl App {
         Ok(true)
     }
 
-    fn save_plan_edit(&mut self, m: &mut PlanEditModal) -> Result<bool> {
+    pub(crate) fn save_plan_edit(&mut self, m: &mut PlanEditModal) -> Result<bool> {
         let subject = self.subject()?;
         let mut course = crate::course::CourseConfig::load_or_default(&self.root, &subject)?;
         course.plan = m.days.clone();
@@ -4857,7 +5039,87 @@ impl App {
         key: KeyEvent,
         control: bool,
     ) -> Result<bool> {
-        const FIELDS: usize = 11;
+        const FIELDS: usize = 13;
+        if m.provider() == config::AiProvider::NotebookLm && !matches!(key.code, KeyCode::Esc) {
+            use crate::modals::NotebookLmCourseAction::*;
+            let end = crate::notebooklm::SETTINGS.len() + 2;
+            let fields = end + 5;
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => m.field = (m.field + fields - 1) % fields,
+                KeyCode::Down | KeyCode::Tab => m.field = (m.field + 1) % fields,
+                KeyCode::Char('l') if control => {
+                    m.field = end;
+                    self.trigger_notebooklm_course(m, List)?;
+                    return Ok(true);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if m.field == end => {
+                    self.trigger_notebooklm_course(m, List)?;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if m.field == end + 1 => {
+                    if let Some(id) = m
+                        .notebooklm_course
+                        .as_ref()
+                        .and_then(|course| course.notebooks.get(course.selected))
+                        .map(|notebook| notebook.id.clone())
+                    {
+                        self.trigger_notebooklm_course(m, Bind(id))?;
+                    }
+                }
+                KeyCode::Left | KeyCode::Right if m.field == end + 1 => {
+                    if let Some(course) = m.notebooklm_course.as_mut()
+                        && !course.notebooks.is_empty()
+                    {
+                        let len = course.notebooks.len();
+                        let delta = if key.code == KeyCode::Right {
+                            1
+                        } else {
+                            len - 1
+                        };
+                        course.selected = (course.selected + delta) % len;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if m.field == end + 2 => {
+                    if m.notebooklm_course
+                        .as_ref()
+                        .is_some_and(|course| course.linked.is_none())
+                    {
+                        self.trigger_notebooklm_course(m, Create)?;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if m.field == end + 3 => {
+                    return self.trigger_ai_settings_test(m);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if m.field == end + 4 => {
+                    return self.save_ai_settings(m);
+                }
+                KeyCode::Char('t') if control => return self.trigger_ai_settings_test(m),
+                KeyCode::Char('s') if control => return self.save_ai_settings(m),
+                KeyCode::Enter => m.field = (m.field + 1) % fields,
+                _ if m.field <= 1 => {}
+                _ if m.field < end => {
+                    let field = crate::notebooklm::SETTINGS[m.field - 2].0;
+                    let value = m.notebooklm_settings.entry(field.into()).or_default();
+                    match key.code {
+                        KeyCode::Backspace => {
+                            value.pop();
+                        }
+                        KeyCode::Char('u') if control => value.clear(),
+                        KeyCode::Char(ch) if !control => value.push(ch),
+                        _ => {}
+                    }
+                    m.error = None;
+                }
+                _ => {}
+            }
+            if m.field > 1
+                || matches!(
+                    key.code,
+                    KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter
+                )
+            {
+                return Ok(true);
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 if matches!(self.pending.as_ref().map(|p| &p.work), Some(Work::TestAi)) {
@@ -4885,6 +5147,19 @@ impl App {
                 m.cycle_effort(delta);
             }
             KeyCode::Char(' ') if m.field == 3 => m.cycle_effort(1),
+            KeyCode::Left | KeyCode::Right if m.field == 4 => {
+                let delta = if key.code == KeyCode::Right { 1 } else { -1 };
+                m.cycle_suggested_translate_model(delta);
+            }
+            KeyCode::Left | KeyCode::Right if m.field == 5 => {
+                let delta = if key.code == KeyCode::Right { 1 } else { -1 };
+                m.cycle_translate_effort(delta);
+            }
+            KeyCode::Char(' ') if m.field == 5 => m.cycle_translate_effort(1),
+            KeyCode::Char('r') if control => {
+                self.trigger_refresh_cli_models();
+                m.models_loading = self.model_fetch_rx.is_some();
+            }
             KeyCode::Char('t') if control => {
                 return self.trigger_ai_settings_test(m);
             }
@@ -4892,12 +5167,12 @@ impl App {
                 return self.save_ai_settings(m);
             }
             KeyCode::Enter => match m.field {
-                9 => return self.trigger_ai_settings_test(m),
-                10 => return self.save_ai_settings(m),
+                11 => return self.trigger_ai_settings_test(m),
+                12 => return self.save_ai_settings(m),
                 _ => m.field = (m.field + 1) % FIELDS,
             },
-            KeyCode::Char(' ') if m.field == 9 => return self.trigger_ai_settings_test(m),
-            KeyCode::Char(' ') if m.field == 10 => return self.save_ai_settings(m),
+            KeyCode::Char(' ') if m.field == 11 => return self.trigger_ai_settings_test(m),
+            KeyCode::Char(' ') if m.field == 12 => return self.save_ai_settings(m),
             KeyCode::Backspace => match m.field {
                 0 => {
                     m.native_lang.pop();
@@ -4908,10 +5183,14 @@ impl App {
                     m.error = None;
                 }
                 4 => {
+                    m.translate_model.pop();
+                    m.error = None;
+                }
+                6 => {
                     m.base_url.pop();
                     m.error = None;
                 }
-                5 => {
+                7 => {
                     if m.gemini_key_dirty {
                         m.gemini_key_input.pop();
                     } else {
@@ -4921,7 +5200,7 @@ impl App {
                     }
                     m.error = None;
                 }
-                6 => {
+                8 => {
                     if m.openai_key_dirty {
                         m.openai_key_input.pop();
                     } else {
@@ -4931,11 +5210,11 @@ impl App {
                     }
                     m.error = None;
                 }
-                7 => {
+                9 => {
                     m.custom_cmd.pop();
                     m.error = None;
                 }
-                8 => {
+                10 => {
                     m.timeout_secs.pop();
                     m.error = None;
                 }
@@ -4944,19 +5223,20 @@ impl App {
             KeyCode::Char('u') if control => match m.field {
                 0 => m.native_lang.clear(),
                 2 => m.model.clear(),
-                4 => m.base_url.clear(),
-                5 => {
+                4 => m.translate_model.clear(),
+                6 => m.base_url.clear(),
+                7 => {
                     m.gemini_key_dirty = true;
                     m.gemini_key_input.clear();
                     m.gemini_key_masked = None;
                 }
-                6 => {
+                8 => {
                     m.openai_key_dirty = true;
                     m.openai_key_input.clear();
                     m.openai_key_masked = None;
                 }
-                7 => m.custom_cmd.clear(),
-                8 => m.timeout_secs.clear(),
+                9 => m.custom_cmd.clear(),
+                10 => m.timeout_secs.clear(),
                 _ => {}
             },
             KeyCode::Char(ch) if !control => match m.field {
@@ -4969,24 +5249,28 @@ impl App {
                     m.error = None;
                 }
                 4 => {
+                    m.translate_model.push(ch);
+                    m.error = None;
+                }
+                6 => {
                     m.base_url.push(ch);
                     m.error = None;
                 }
-                5 => {
+                7 => {
                     m.gemini_key_dirty = true;
                     m.gemini_key_input.push(ch);
                     m.error = None;
                 }
-                6 => {
+                8 => {
                     m.openai_key_dirty = true;
                     m.openai_key_input.push(ch);
                     m.error = None;
                 }
-                7 => {
+                9 => {
                     m.custom_cmd.push(ch);
                     m.error = None;
                 }
-                8 if ch.is_ascii_digit() => {
+                10 if ch.is_ascii_digit() => {
                     m.timeout_secs.push(ch);
                     m.error = None;
                 }
@@ -4997,12 +5281,12 @@ impl App {
         Ok(true)
     }
 
-    fn trigger_ai_settings_test(&mut self, m: &mut AiSettingsModal) -> Result<bool> {
+    pub(crate) fn trigger_ai_settings_test(&mut self, m: &mut AiSettingsModal) -> Result<bool> {
         match m.build_config() {
             Ok(cfg) => {
                 // Keep modal open; result is populated into m.test_result by poll().
                 self.modal = Some(Modal::AiSettings(Box::new(m.clone())));
-                self.begin_ai_test(cfg)?;
+                self.begin_ai_test(cfg, m.notebooklm_settings.clone())?;
                 if let Some(Modal::AiSettings(updated)) = self.modal.take() {
                     *m = *updated;
                 }
@@ -5014,7 +5298,77 @@ impl App {
         Ok(true)
     }
 
-    fn save_ai_settings(&mut self, m: &mut AiSettingsModal) -> Result<bool> {
+    pub(crate) fn trigger_notebooklm_course(
+        &mut self,
+        modal: &mut AiSettingsModal,
+        action: crate::modals::NotebookLmCourseAction,
+    ) -> Result<()> {
+        use crate::modals::NotebookLmCourseAction::*;
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        let Some(course) = modal.notebooklm_course.as_mut() else {
+            return Ok(());
+        };
+        if matches!(action, Upload) && !course.previewed {
+            return Ok(());
+        }
+        let subject = course.subject.clone();
+        let work_subject = subject.clone();
+        let root = self.root.clone();
+        let lang = self.lang;
+        let values = modal.notebooklm_settings.clone();
+        let (sender, receiver) = mpsc::channel();
+        let is_list = matches!(action, List);
+        let args = match &action {
+            List => vec![],
+            Bind(id) => vec!["bind".to_owned(), id.clone()],
+            Create => vec!["create".to_owned(), subject.clone()],
+            Preview => vec!["sync".to_owned()],
+            Upload => vec!["sync".to_owned(), "--apply".to_owned()],
+        };
+        thread::Builder::new()
+            .name("studia-notebooklm-settings".into())
+            .spawn(move || {
+                let result = if is_list {
+                    crate::notebooklm::list_notebooks(&root, lang, values)
+                        .and_then(|listed| Ok(serde_json::to_string(&listed)?))
+                } else {
+                    crate::notebooklm::command_with_settings(
+                        &root,
+                        Some(&work_subject),
+                        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                        lang,
+                        values,
+                    )
+                };
+                let _ = sender.send(result);
+            })?;
+        course.previewed = false;
+        course.feedback = Some(
+            lang.pick(
+                "NotebookLM işlemi sürüyor…",
+                "NotebookLM operation in progress…",
+            )
+            .into(),
+        );
+        self.pending = Some(Pending {
+            work: Work::NotebookLmSettings { subject, action },
+            receiver,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn ai_chat_failure(&self, kind: &JobKind, err: &dyn std::fmt::Display) -> CoachReply {
+        if ai::notebooklm_selected(&self.root) {
+            CoachReply::Failed(config::redact_error(&self.root, err))
+        } else {
+            CoachReply::Failed(bot::failure_text_in(kind, self.lang).into())
+        }
+    }
+
+    pub(crate) fn save_ai_settings(&mut self, m: &mut AiSettingsModal) -> Result<bool> {
         let normalized_lang = crate::i18n::normalize_native_lang(&m.native_lang);
         if normalized_lang.is_empty() {
             m.error = Some(
@@ -5044,6 +5398,378 @@ impl App {
             )
             .into();
         Ok(false)
+    }
+
+    pub(crate) fn select_subject_by_index(&mut self, index: usize) -> Result<()> {
+        if index >= self.subjects.len() {
+            return Ok(());
+        }
+        self.selected = index;
+        self.store
+            .set_state("active_subject", &self.subjects[self.selected].name)?;
+        self.input.clear();
+        self.scroll = 0;
+        self.plan_view_day = None;
+        self.task_selected = 0;
+        self.coach_step = None;
+        self.coach_ready = None;
+        self.plan_proposal = None;
+        self.deneme_chat = None;
+        self.plan_chat = None;
+        if self.lesson.is_some() {
+            self.close_session()?;
+        } else {
+            self.clear_lesson_state();
+        }
+        self.anki_session = None;
+        self.anki_tag_idx = 0;
+        self.anki_inc_idx = 0;
+        self.anki_view = AnkiView::Overview;
+        if self.session.is_some() {
+            self.persist_active_session()?;
+        }
+        self.refresh()?;
+        if self.tab == DENEME_TAB {
+            self.deneme_selected = 0;
+            self.load_denemeler()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn answer_current_question(&mut self, choice: usize) -> Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if !session
+            .questions
+            .get(session.position)
+            .is_some_and(|question| choice < question.value.choices.len())
+        {
+            return Ok(());
+        }
+        let current_q = session.questions.get(session.position).cloned();
+        let is_exam = session.is_exam;
+        let feedback = session.answer_in(&mut self.store, choice, self.lang)?;
+        self.last_wrong_choice = current_q
+            .as_ref()
+            .filter(|q| choice != q.value.answer_index)
+            .map(|q| (q.id, choice));
+        self.feedback_translation = if !is_exam {
+            current_q.map(|q| FeedbackTranslation {
+                question_id: q.id,
+                explanation: q.value.explanation,
+                translated: None,
+                show: false,
+            })
+        } else {
+            None
+        };
+        self.feedback = Some(feedback);
+        self.scroll = 0;
+        self.persist_active_session()?;
+        self.refresh()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn busy_status(&self) -> Option<(&'static str, Duration, bool)> {
+        self.pending.as_ref().map(|pending| {
+            let elapsed = pending.started.elapsed();
+            let (label, cancellable) = match &pending.work {
+                Work::Index => (
+                    self.lang
+                        .pick("Kaynaklar indeksleniyor", "Indexing sources"),
+                    false,
+                ),
+                Work::NotebookLm | Work::NotebookLmSettings { .. } => ("NotebookLM", false),
+                Work::Coach { .. } => (
+                    self.lang.pick(
+                        "Koç bir sonraki adımı seçiyor",
+                        "Coach is choosing next step",
+                    ),
+                    true,
+                ),
+                Work::PlanAdapt { .. } => (
+                    self.lang
+                        .pick("Koç planı gözden geçiriyor", "Coach is reviewing the plan"),
+                    true,
+                ),
+                Work::TestAi => (
+                    self.lang
+                        .pick("AI bağlantısı test ediliyor", "Testing AI connection"),
+                    true,
+                ),
+                Work::Translate { .. } => (self.lang.pick("Çevriliyor", "Translating"), true),
+                Work::Ai { kind, .. } => (
+                    job_label(kind, self.lang),
+                    !matches!(
+                        kind,
+                        JobKind::DenemeCoach { .. }
+                            | JobKind::LessonChat { .. }
+                            | JobKind::PlanChat { .. }
+                    ),
+                ),
+            };
+            (label, elapsed, cancellable)
+        })
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn run_slash_or_ask(&mut self, text: &str) -> Result<()> {
+        self.route(text)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn clear_status(&mut self) {
+        self.status.clear();
+        self.status_seen.clear();
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn can_quiz_from_answer(&self) -> bool {
+        self.answer_question.is_some() && self.pending.is_none()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_new_quiz(&mut self, topic: &str, count: usize) -> Result<()> {
+        let topic = if topic.trim().is_empty() {
+            self.lang.pick("Genel", "General").to_string()
+        } else {
+            topic.trim().to_string()
+        };
+        if !(1..=30).contains(&count) {
+            self.status = self
+                .lang
+                .pick(
+                    "Soru sayısı 1–30 arasında olmalı.",
+                    "Question count must be between 1 and 30.",
+                )
+                .into();
+            return Ok(());
+        }
+        let (parsed_topic, parsed_count) =
+            bot::quiz_request_in(&format!("{topic} {count}"), self.lang)?;
+        self.quiz(&parsed_topic, parsed_count)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_saved_quiz(&mut self) -> Result<()> {
+        self.saved_quiz()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_sample_quiz(&mut self) -> Result<()> {
+        self.sample_quiz()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_due_review(&mut self, count: usize, is_exact: bool) -> Result<()> {
+        self.review(count, is_exact)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn advance_quiz(&mut self) -> Result<()> {
+        self.quiz_enter()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_explain_topic(&mut self, topic: &str) -> Result<()> {
+        self.open_or_begin_lesson(topic.trim(), None)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn run_plan_task(&mut self, task_idx: usize) -> Result<()> {
+        self.task_selected = task_idx;
+        self.plan_enter()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn send_lesson_followup(&mut self, text: &str) -> Result<()> {
+        if self.lesson.is_none() {
+            return Ok(());
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.clear_lesson_state();
+            self.editing = None;
+            self.scroll = 0;
+            self.persist_active_session()?;
+            return Ok(());
+        }
+        self.lesson_turn(
+            trimmed.to_string(),
+            ai_generate(&self.root, self.subject().ok(), self.lang),
+        )
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_lesson(&mut self) -> Result<()> {
+        self.end_session_early()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn start_mock_exam(&mut self, count: Option<usize>) -> Result<()> {
+        let count = count.unwrap_or_else(|| self.course.exam_question_count());
+        self.deneme(count)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn select_and_open_deneme_chat(&mut self, idx: usize) -> Result<()> {
+        if idx >= self.deneme_items.len() {
+            return Ok(());
+        }
+        self.deneme_selected = idx;
+        self.open_deneme_chat(ai_generate(&self.root, self.subject().ok(), self.lang))
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn delete_deneme_by_id(&mut self, id: i64) -> Result<()> {
+        if let Some(pos) = self.deneme_items.iter().position(|item| item.id == id) {
+            bot::delete_deneme(&mut self.store, &self.root, &self.deneme_items[pos])?;
+            self.load_denemeler()?;
+            self.refresh()?;
+            self.status = self
+                .lang
+                .pick("✓ Deneme silindi.", "✓ Exam deleted.")
+                .into();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn send_deneme_chat_message(&mut self, text: &str) -> Result<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.deneme_chat.is_none() {
+            return Ok(());
+        }
+        self.input = trimmed.to_string();
+        let res = self.send_deneme_chat(ai_generate(&self.root, self.subject().ok(), self.lang));
+        self.input.clear();
+        res
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn step_deneme_wrong(&mut self, forward: bool) -> Result<()> {
+        self.step_wrong(
+            forward,
+            ai_generate(&self.root, self.subject().ok(), self.lang),
+        )
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_deneme_chat(&mut self) {
+        self.deneme_chat = None;
+        self.editing = None;
+        self.scroll = 0;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn open_plan_studio_ai(&mut self) -> Result<()> {
+        self.open_plan_studio(ai_generate(&self.root, self.subject().ok(), self.lang))
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn send_plan_chat_message(&mut self, text: &str) -> Result<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.plan_chat.is_none() {
+            return Ok(());
+        }
+        self.plan_chat_turn(
+            trimmed.to_string(),
+            ai_generate(&self.root, self.subject().ok(), self.lang),
+        )
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn toggle_plan_auto_start(&mut self) {
+        if let Some(chat) = self.plan_chat.as_mut() {
+            chat.auto_start = !chat.auto_start;
+        }
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn reset_plan_studio_ai(&mut self) -> Result<()> {
+        self.reset_plan_studio(ai_generate(&self.root, self.subject().ok(), self.lang))
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_plan_studio(&mut self) {
+        self.plan_chat = None;
+        self.editing = None;
+        self.scroll = 0;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn reveal_anki_card(&mut self) {
+        if let Some(session) = self.anki_session.as_mut() {
+            session.revealed = true;
+            self.scroll = 0;
+        }
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_anki_session(&mut self) {
+        self.anki_session = None;
+        self.scroll = 0;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn generate_flashcards_from_input(&mut self, raw: &str) -> Result<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let (topic, count) = bot::flashcard_request_in(trimmed, self.lang)?;
+        self.begin_ai(JobKind::GenerateFlashcards { topic, count })
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn set_anki_tag_index(&mut self, idx: usize) {
+        self.anki_tag_idx = idx.min(self.anki_tags.len());
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn toggle_anki_high_yield(&mut self) {
+        self.anki_high_yield_only = !self.anki_high_yield_only;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn set_anki_view(&mut self, view: AnkiView) {
+        self.anki_view = view;
+        self.scroll = 0;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn select_incubation(&mut self, idx: usize) {
+        if !self.anki_incubation.is_empty() {
+            self.anki_inc_idx = idx.min(self.anki_incubation.len().saturating_sub(1));
+        }
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_modal(&mut self) {
+        if matches!(self.pending.as_ref().map(|p| &p.work), Some(Work::TestAi)) {
+            self.pending = None;
+        }
+        self.modal = None;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn set_plan_day(&mut self, day: usize) {
+        let len = self.course.plan.len();
+        if len > 0 && (1..=len).contains(&day) {
+            self.plan_view_day = Some(day);
+            self.task_selected = 0;
+        }
     }
 }
 
@@ -6822,7 +7548,16 @@ mod tests {
         for _ in 0..4 {
             key(&mut app, KeyCode::Right);
         }
-        // Move to Base URL (field 4) -> GEMINI_API_KEY (field 5).
+        // Move to Translate Model (field 4) and enter custom translate model.
+        key(&mut app, KeyCode::Tab);
+        for ch in "gemini-4-hydrogen".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        // Move to Translate Effort (field 5) and pick "low" (auto -> minimal -> low).
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Right);
+        // Move to Base URL (field 6) -> GEMINI_API_KEY (field 7).
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::Tab);
         for ch in "gem-secret-key-9999".chars() {
@@ -6844,6 +7579,8 @@ mod tests {
         assert!(dotenv.contains("STUDIA_AI_PROVIDER=gemini"));
         assert!(dotenv.contains("STUDIA_AI_MODEL=gemini-3.8-flash"));
         assert!(dotenv.contains("STUDIA_AI_EFFORT=high"));
+        assert!(dotenv.contains("STUDIA_TRANSLATE_MODEL=gemini-4-hydrogen"));
+        assert!(dotenv.contains("STUDIA_TRANSLATE_EFFORT=low"));
         assert!(dotenv.contains("GEMINI_API_KEY=gem-secret-key-9999"));
 
         // `/model gpt-5-mini` and `/effort xhigh` update .env directly and refresh badge.

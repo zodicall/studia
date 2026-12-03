@@ -1722,7 +1722,10 @@ pub fn prepare_job_in(
     kind: &JobKind,
     lang: Lang,
 ) -> Result<(String, String)> {
-    sources::index(root, false)?;
+    let remote_sources = ai::notebooklm_selected(root);
+    if !remote_sources {
+        sources::index(root, false)?;
+    }
     let course = course::CourseConfig::load_or_default(root, subject)?;
     let title = course.display_title(subject);
     let exam_cats = course
@@ -1778,7 +1781,34 @@ pub fn prepare_job_in(
         }
         JobKind::PlanAdapt { .. } => title.to_string(),
     };
-    prepare_job_with_query(root, store, subject, &course, kind, &query, lang)
+    prepare_job_with_query(
+        root,
+        store,
+        subject,
+        &course,
+        kind,
+        (!remote_sources).then_some(query.as_str()),
+        lang,
+    )
+}
+
+/// NotebookLM sorgusu için geçmişi kısaltır: son 2 tur, mesaj başına en çok 250 karakter.
+fn compact_remote_history(history: Vec<(String, String)>) -> Vec<(String, String)> {
+    const MESSAGES: usize = 4;
+    const CHARS: usize = 250;
+    let skip = history.len().saturating_sub(MESSAGES);
+    history
+        .into_iter()
+        .skip(skip)
+        .map(|(role, text)| {
+            let text = if text.chars().count() > CHARS {
+                format!("{}…", text.chars().take(CHARS).collect::<String>())
+            } else {
+                text
+            };
+            (role, text)
+        })
+        .collect()
 }
 
 fn prepare_job_with_query(
@@ -1787,7 +1817,7 @@ fn prepare_job_with_query(
     subject: &str,
     course: &course::CourseConfig,
     kind: &JobKind,
-    query: &str,
+    query: Option<&str>,
     lang: Lang,
 ) -> Result<(String, String)> {
     let title = course.display_title(subject);
@@ -1806,11 +1836,15 @@ fn prepare_job_with_query(
         .map(|r| format!("\n{r}"))
         .unwrap_or_default();
 
-    let sources = match kind {
-        JobKind::GeneratePlan { .. } | JobKind::PlanChat { .. } | JobKind::PlanAdapt { .. } => {
-            sources::text(root, subject, query).unwrap_or_default()
-        }
-        _ => sources::text(root, subject, query)?,
+    // NotebookLM: kaynaklar defterde; sorgu uzunluğu sınırlı olduğundan dosya listesi ve plan JSON'u gönderilmez.
+    let remote = query.is_none();
+    let sources = match (kind, query) {
+        (_, None) => String::new(),
+        (
+            JobKind::GeneratePlan { .. } | JobKind::PlanChat { .. } | JobKind::PlanAdapt { .. },
+            Some(query),
+        ) => sources::text(root, subject, query).unwrap_or_default(),
+        (_, Some(query)) => sources::text(root, subject, query)?,
     };
     let history = match kind {
         JobKind::DenemeCoach { history, .. }
@@ -1818,6 +1852,11 @@ fn prepare_job_with_query(
         | JobKind::PlanChat { history, .. } => history.clone(),
         JobKind::PlanAdapt { .. } => Vec::new(),
         _ => store.history(subject)?,
+    };
+    let history = if remote {
+        compact_remote_history(history)
+    } else {
+        history
     };
     let quality = ai::quality_rules(lang);
     let kazanim = ai::kazanim_rules(lang);
@@ -2051,7 +2090,11 @@ fn prepare_job_with_query(
             focus,
             ..
         } => {
-            let catalog = sources::catalog(root, subject, 60).unwrap_or_default();
+            let catalog = if remote {
+                Vec::new()
+            } else {
+                sources::catalog(root, subject, 60).unwrap_or_default()
+            };
             let weak_topics = store.weakest_topics(subject, 5).unwrap_or_default();
             let due_reviews = store.review_counts(subject, Utc::now()).map_or(0, |r| r.0);
             let (plan_prompt, nonce) = ai::plan_request(
@@ -2071,7 +2114,11 @@ fn prepare_job_with_query(
         JobKind::PlanChat {
             question, draft, ..
         } => {
-            let catalog = sources::catalog(root, subject, 60).unwrap_or_default();
+            let catalog = if remote {
+                Vec::new()
+            } else {
+                sources::catalog(root, subject, 60).unwrap_or_default()
+            };
             let weak_topics = store.weakest_topics(subject, 5).unwrap_or_default();
             let due_reviews = store.review_counts(subject, Utc::now()).map_or(0, |r| r.0);
             let (plan_prompt, nonce) = ai::plan_chat_request(
@@ -2083,6 +2130,7 @@ fn prepare_job_with_query(
                 &weak_topics,
                 due_reviews,
                 lang,
+                remote,
             );
             inner_nonce = nonce;
             (plan_prompt, ai::plan_chat_schema())
@@ -2091,7 +2139,10 @@ fn prepare_job_with_query(
             ai::flashcards_topic_request(course, topic, *count, lang),
             ai::flashcards_topic_schema(*count),
         ),
-        JobKind::CuotibenAnalyze { question_id, chosen } => {
+        JobKind::CuotibenAnalyze {
+            question_id,
+            chosen,
+        } => {
             let (_, q) = store
                 .question_by_id(*question_id)?
                 .ok_or_else(|| invalid(lang.pick("Soru bulunamadı.", "Question not found.")))?;
@@ -2110,7 +2161,7 @@ fn prepare_job_with_query(
             )
         }
         JobKind::PlanAdapt { ctx } => {
-            let (prompt, nonce) = ai::plan_adapt_request(ctx, lang);
+            let (prompt, nonce) = ai::plan_adapt_request(ctx, lang, remote);
             inner_nonce = nonce;
             (prompt, ai::plan_adapt_schema())
         }
@@ -2303,9 +2354,10 @@ pub fn save_job_in(
         }
         JobKind::GeneratePlan { days, .. } => Ok(JobResult::Plan(ai::parse_plan(raw, *days)?)),
         JobKind::PlanChat { .. } => Ok(JobResult::PlanChat(ai::parse_plan_chat(raw)?)),
-        JobKind::PlanAdapt { ctx } => {
-            Ok(JobResult::PlanAdapt(ai::parse_plan_adapt(raw, ctx.editable_from_day)?))
-        }
+        JobKind::PlanAdapt { ctx } => Ok(JobResult::PlanAdapt(ai::parse_plan_adapt(
+            raw,
+            ctx.editable_from_day,
+        )?)),
         JobKind::GenerateFlashcards { count, .. } => {
             let payload = ai::parse_cuotiben_payload(raw)?;
             if payload.route != ai::CuotibenRoute::AnkiCard || payload.cards.len() != *count {
@@ -2532,6 +2584,7 @@ struct Pending {
     kind: JobKind,
     receiver: Receiver<Result<String>>,
     cancelled: bool,
+    notebooklm: bool,
     /// Bu iş bir plan görevinin parçasıysa (başlangıç, gün, görev): yalnızca başarıda işaretlenir.
     plan_task: Option<(NaiveDate, usize, usize)>,
 }
@@ -4150,7 +4203,11 @@ impl Bot {
                 if !card.extra_context.trim().is_empty() {
                     body.push_str(&format!("\n\n{}", card.extra_context));
                 }
-                if let Some(hint) = card.mnemonic_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(hint) = card
+                    .mnemonic_hint
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
                     body.push_str(&format!("\n💡 _{hint}_"));
                 }
                 let mut rows = vec![vec![
@@ -4188,9 +4245,9 @@ impl Bot {
                     .as_ref()
                     .map(|s| (now - s.shown_at).num_milliseconds().max(0))
                     .unwrap_or(0);
-                let outcome = self
-                    .store
-                    .record_flashcard_review(card_id, rating, duration_ms, now)?;
+                let outcome =
+                    self.store
+                        .record_flashcard_review(card_id, rating, duration_ms, now)?;
                 let interval = match lang {
                     Lang::Tr => &outcome.interval_label_tr,
                     Lang::En => &outcome.interval_label_en,
@@ -4392,10 +4449,18 @@ impl Bot {
             }
         };
         let (sender, receiver) = mpsc::channel();
+        let remote = ai::notebooklm_selected(&self.root);
+        let root = self.root.clone();
+        let work_subject = subject.clone();
         if thread::Builder::new()
             .name("studia-ai".into())
             .spawn(move || {
-                let _ = sender.send(ai(prompt, schema));
+                let result = if remote {
+                    ai::generate_for_course(&root, &work_subject, lang, &prompt, &schema, false)
+                } else {
+                    ai(prompt, schema)
+                };
+                let _ = sender.send(result);
             })
             .is_err()
         {
@@ -4415,6 +4480,7 @@ impl Bot {
             kind,
             receiver,
             cancelled: false,
+            notebooklm: remote,
             plan_task,
         });
         Ok(())
@@ -4445,6 +4511,15 @@ impl Bot {
             return self.edit(
                 pending.message_id,
                 lang.pick("Quiz iptal edildi.", "Quiz cancelled."),
+                caller,
+            );
+        }
+        if pending.notebooklm
+            && let Err(err) = &result
+        {
+            return self.edit(
+                pending.message_id,
+                &config::redact_error(&self.root, err),
                 caller,
             );
         }
@@ -4895,7 +4970,10 @@ impl Bot {
             return Ok(());
         }
         let course = self.load_course(&subject);
-        let due = self.store.review_counts(&subject, Utc::now()).map_or(0, |r| r.0);
+        let due = self
+            .store
+            .review_counts(&subject, Utc::now())
+            .map_or(0, |r| r.0);
         let Some(ctx) =
             coach::detect_adapt_trigger(&self.store, &self.root, &subject, &course, due, today)?
         else {
@@ -4974,6 +5052,11 @@ impl Bot {
         let command = raw_cmd.split('@').next().unwrap_or(raw_cmd);
         let lang = self.lang();
         match command {
+            "/notebooklm" => {
+                let subject = self.active_subject()?;
+                let summary = crate::notebooklm::course_status(&self.root, &subject, lang)?;
+                self.send(&summary, None, caller)?;
+            }
             "/yardim" | "/start" | "/help" => {
                 let (active_name, plan_info) = match self.active_subject() {
                     Ok(subject) => {
@@ -5525,7 +5608,10 @@ impl Bot {
                     self.finish_session(true, caller)?;
                 } else if self.fc_session.take().is_some() {
                     self.send(
-                        lang.pick("FSRS kart oturumu bitirildi.", "FSRS flashcard session ended."),
+                        lang.pick(
+                            "FSRS kart oturumu bitirildi.",
+                            "FSRS flashcard session ended.",
+                        ),
                         None,
                         caller,
                     )?;
@@ -7052,6 +7138,7 @@ mod tests {
             },
             receiver,
             cancelled: false,
+            notebooklm: false,
             plan_task: None,
         });
         bot.handle_update(&message("/tekrar"), &mut caller(&mut calls), no_ai)
