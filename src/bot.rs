@@ -889,6 +889,11 @@ pub enum JobKind {
     Lesson {
         topic: String,
     },
+    /// Açık dersin şematik notunu ayrı ister (NotebookLM veya notsuz eski kayıt; yalnızca TUI/GUI).
+    LessonNotes {
+        topic: String,
+        lesson: String,
+    },
     Deneme {
         count: usize,
     },
@@ -948,6 +953,7 @@ pub enum JobResult {
     Answer(String),
     Quiz(Vec<StoredQuestion>),
     Lesson(ai::Lesson),
+    Notes(crate::notes::Notes),
     Vocab(Vec<ai::Card>),
     Plan(Vec<course::DayConfig>),
     PlanChat(ai::PlanChatReply),
@@ -1738,6 +1744,7 @@ pub fn prepare_job_in(
         JobKind::Answer { question } => question.clone(),
         JobKind::Quiz { topic, .. }
         | JobKind::Lesson { topic }
+        | JobKind::LessonNotes { topic, .. }
         | JobKind::Vocab { topic, .. }
         | JobKind::GenerateFlashcards { topic, .. } => topic.clone(),
         JobKind::CuotibenAnalyze { question_id, .. } => store
@@ -1850,7 +1857,7 @@ fn prepare_job_with_query(
         JobKind::DenemeCoach { history, .. }
         | JobKind::LessonChat { history, .. }
         | JobKind::PlanChat { history, .. } => history.clone(),
-        JobKind::PlanAdapt { .. } => Vec::new(),
+        JobKind::PlanAdapt { .. } | JobKind::LessonNotes { .. } => Vec::new(),
         _ => store.history(subject)?,
     };
     let history = if remote {
@@ -2079,10 +2086,33 @@ fn prepare_job_with_query(
                     " Then add a 5-question reinforcement quiz ({choices} choices each) on this topic.{exam_rules_line} Return JSON with lesson and questions fields. {kazanim} {quality}"
                 ),
             };
+            // NotebookLM sorgusu ~6 bin karakterle sınırlı: not orada ayrı istenir.
+            let rules = if remote {
+                String::new()
+            } else {
+                crate::notes::prompt_rules(lang)
+            };
             (
-                format!("{lesson_req}{follow_up}"),
-                ai::lesson_schema_for(choices),
+                format!("{lesson_req}{follow_up}{rules}"),
+                ai::lesson_schema_for(choices, !remote),
             )
+        }
+        JobKind::LessonNotes { topic, lesson } => {
+            // NotebookLM için anlatımın başı yeterli; kaynaklar zaten defterde.
+            const REMOTE_LESSON_CHARS: usize = 1_800;
+            let lesson = if remote && lesson.chars().count() > REMOTE_LESSON_CHARS {
+                format!(
+                    "{}…",
+                    lesson.chars().take(REMOTE_LESSON_CHARS).collect::<String>()
+                )
+            } else {
+                lesson.clone()
+            };
+            let nonce = ai::untrusted_nonce();
+            let fenced = ai::fence_untrusted("lesson", &nonce, &lesson);
+            let prompt = crate::notes::request(title, topic, &fenced, &nonce, lang);
+            inner_nonce = Some(nonce);
+            (prompt, crate::notes::schema().to_string())
         }
         JobKind::GeneratePlan {
             days,
@@ -2173,6 +2203,7 @@ fn prepare_job_with_query(
             | JobKind::Vocab { .. }
             | JobKind::DenemeCoach { .. }
             | JobKind::LessonChat { .. }
+            | JobKind::LessonNotes { .. }
             | JobKind::GeneratePlan { .. }
             | JobKind::PlanChat { .. }
             | JobKind::PlanAdapt { .. }
@@ -2181,6 +2212,14 @@ fn prepare_job_with_query(
             | JobKind::RepairLeech { .. }
     ) {
         request
+    } else if remote {
+        // NotebookLM sorgu sınırı: daha az ve daha kısa geçmiş soru.
+        let recent: Vec<String> = store
+            .recent_questions(subject, 8)?
+            .into_iter()
+            .map(|q| q.chars().take(90).collect())
+            .collect();
+        request + &avoid_repeats_in(&recent, lang)
     } else {
         request + &avoid_repeats_in(&store.recent_questions(subject, 20)?, lang)
     };
@@ -2225,6 +2264,12 @@ pub fn failure_text_in(kind: &JobKind, lang: Lang) -> &'static str {
         }
         (JobKind::Lesson { .. }, Lang::En) => {
             "Could not prepare the lesson. Please try again shortly."
+        }
+        (JobKind::LessonNotes { .. }, Lang::Tr) => {
+            "Şematik not hazırlanamadı. Biraz sonra tekrar deneyin."
+        }
+        (JobKind::LessonNotes { .. }, Lang::En) => {
+            "Could not prepare schematic notes. Please try again shortly."
         }
         (JobKind::Vocab { .. }, Lang::Tr) => {
             "Kelime kartları hazırlanamadı. Biraz sonra tekrar deneyin."
@@ -2347,6 +2392,7 @@ pub fn save_job_in(
             Ok(JobResult::Quiz(stored))
         }
         JobKind::Lesson { .. } => Ok(JobResult::Lesson(ai::parse_lesson(raw)?)),
+        JobKind::LessonNotes { .. } => Ok(JobResult::Notes(crate::notes::parse(raw)?)),
         JobKind::Vocab { count, .. } => Ok(JobResult::Vocab(ai::parse_vocab(raw, *count)?)),
         // Koç ve ders içi sohbet yanıtları kendi belleğinde tutulur; Sor geçmişine yazılmaz.
         JobKind::DenemeCoach { .. } | JobKind::LessonChat { .. } => {
@@ -4664,6 +4710,8 @@ impl Bot {
                     self.edit(pending.message_id, &msg, caller)
                 }
                 JobResult::PlanChat(reply) => self.edit(pending.message_id, &reply.reply, caller),
+                // Şematik not yalnızca TUI/GUI'de istenir.
+                JobResult::Notes(_) => Ok(()),
                 JobResult::Flashcards { cards, tag } => {
                     let topic = match &pending.kind {
                         JobKind::GenerateFlashcards { topic, .. } => topic.as_str(),
@@ -6766,6 +6814,74 @@ mod tests {
             source: "ders.md".into(),
             topic: None,
         }
+    }
+
+    #[test]
+    fn notebooklm_lesson_query_leaves_schematic_notes_to_a_separate_short_request() {
+        // NotebookLM ~6 bin karakterin üstündeki sorguları reddediyor: ders sorgusuna not
+        // kuralları/şeması eklenmez, ayrı not sorgusu uzun bir anlatımla da sınıra sığar.
+        let (root, mut bot) = setup();
+        let course = course::CourseConfig::load_or_default(root.path(), "Ders").unwrap();
+        let recent: Vec<ai::Question> = (0..20)
+            .map(|i| ai::Question {
+                question: format!("{i}. {}", "Uzun bir geçmiş soru metni ".repeat(8)),
+                ..question()
+            })
+            .collect();
+        bot.store.add_questions("Ders", "Konu", recent).unwrap();
+        let lesson = JobKind::Lesson {
+            topic: "Konu".into(),
+        };
+        let (remote_prompt, remote_schema) = prepare_job_with_query(
+            root.path(),
+            &bot.store,
+            "Ders",
+            &course,
+            &lesson,
+            None,
+            Lang::Tr,
+        )
+        .unwrap();
+        assert!(!remote_schema.contains("\"notes\""));
+        assert!(!remote_prompt.contains("notes alanında"));
+        let (local_prompt, local_schema) = prepare_job_with_query(
+            root.path(),
+            &bot.store,
+            "Ders",
+            &course,
+            &lesson,
+            Some("Konu"),
+            Lang::Tr,
+        )
+        .unwrap();
+        assert!(local_schema.contains("\"notes\""));
+        assert!(local_prompt.contains("notes alanında"));
+        let total = remote_prompt.chars().count() + remote_schema.chars().count() + 200;
+        assert!(total <= crate::notebooklm::MAX_QUERY_CHARS, "{total}");
+
+        let notes = JobKind::LessonNotes {
+            topic: "Konu".into(),
+            lesson: "Uzun ders anlatımı. ".repeat(1_000),
+        };
+        let (prompt, schema) = prepare_job_with_query(
+            root.path(),
+            &bot.store,
+            "Ders",
+            &course,
+            &notes,
+            None,
+            Lang::Tr,
+        )
+        .unwrap();
+        // generate() talimat ve dil satırı için ~200 karakter daha ekler.
+        let total = prompt.chars().count() + schema.chars().count() + 200;
+        assert!(total <= crate::notebooklm::MAX_QUERY_CHARS, "{total}");
+        let reply = r#"{"title":"Konu","blocks":[{"kind":"flow","items":["a","b","c"]}]}"#;
+        assert!(matches!(
+            save_job_in(&mut bot.store, "Ders", &notes, reply, Lang::Tr).unwrap(),
+            JobResult::Notes(n) if n.blocks.len() == 1
+        ));
+        assert!(save_job_in(&mut bot.store, "Ders", &notes, r#"{"blocks":[]}"#, Lang::Tr).is_err());
     }
 
     /// `count` questions with distinct text (duplicates are rejected by validation).

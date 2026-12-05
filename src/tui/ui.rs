@@ -1,4 +1,4 @@
-use crate::app::{
+﻿use crate::app::{
     ANKI_TAB, AnkiSession, AnkiView, App, CoachMode, CoachReply, DenemeChat, Input, PLAN_TAB,
     PlanChat, tabs,
 };
@@ -55,11 +55,12 @@ Deneme   ↑/↓ seç · Enter koçla tartış · d sil (y onay)
          sohbette Tab/Shift+Tab yanlışları gez · Ctrl+F Cuotiben · Enter gönder
 Bugün    ←/→ gün değiştir · ↑/↓ görev · Enter çalıştır · b başlat
          g Planla sekmesini aç · e planı elle düzenle · derste Ctrl+T çevir
+         derste Ctrl+N şematik not · Ctrl+E PDF/MD dışa aktar
 Planla   Enter / n AI ile plan tartış · ←/→ taslak gün · Ctrl+B bugünden başlat
          Ctrl+S taslağı kaydet · Ctrl+N sıfırla · Esc çık
 Kartlar  Enter FSRS çalış · n AI kart üret · t/←/→ etiket · h High-Yield
          k Kuluçka · s Strateji Defteri · x Anki dışa aktar
-         tekrarda Space/Enter cevabı aç · 1 Hatırlamadım · 2 Hatırladım · r Sülük AI onar
+         tekrarda Space/Enter cevabı aç · 1 Hatırlamadım · 2 Hatırladım · z geri al · r Sülük AI onar
          F3 koçu aç/kapat · F5 AI ve model ayarları
 Her yerde PgUp / PgDn kaydır · Esc AI işini iptal eder · F1 / ? yardım";
 
@@ -80,6 +81,7 @@ Exams    ↑/↓ select · Enter discuss with coach · d delete (y confirm)
          in chat Tab/Shift+Tab step mistakes · Ctrl+F Cuotiben · Enter send
 Today    ←/→ change day · ↑/↓ task · Enter run · b start plan
          g open Plan tab · e edit plan manually · in lesson Ctrl+T translate
+         in lesson Ctrl+N schematic notes · Ctrl+E export PDF/MD
 Plan     Enter / n discuss plan with AI · ←/→ draft day · Ctrl+B toggle start today
          Ctrl+S save draft · Ctrl+N reset · Esc exit
 Cards    Enter FSRS study · n AI generate · t/←/→ tag filter · h High-Yield
@@ -752,7 +754,15 @@ fn draw_practice(frame: &mut Frame, content: Rect, app: &App) {
 fn draw_lesson(frame: &mut Frame, content: Rect, app: &App, lesson: &str) {
     let [panel_area, input] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(content);
-    let mut text = if app.lesson_show_translated
+    let showing_notes = app.lesson_show_notes && app.lesson_notes.is_some();
+    let mut text = if showing_notes && let Some(notes) = &app.lesson_notes {
+        crate::notes::to_tui_text(
+            notes,
+            &app.lesson_topic,
+            app.lang,
+            usize::from(panel_area.width.saturating_sub(2)),
+        )
+    } else if app.lesson_show_translated
         && let Some(translated) = &app.lesson_translated
     {
         translated.clone()
@@ -791,15 +801,26 @@ fn draw_lesson(frame: &mut Frame, content: Rect, app: &App, lesson: &str) {
     } else {
         app.scroll.min(max)
     };
-    let label = app.lang.pick("Ders anlatımı", "Lesson");
+    let label = if showing_notes {
+        app.lang.pick("Şematik not", "Schematic notes")
+    } else {
+        app.lang.pick("Ders anlatımı", "Lesson")
+    };
+    let notes_hint = match (showing_notes, app.lesson_notes.is_some(), app.lang) {
+        (true, _, Lang::Tr) => " · Ctrl+N anlatım · Ctrl+E dışa aktar",
+        (true, _, Lang::En) => " · Ctrl+N lesson · Ctrl+E export",
+        (false, true, Lang::Tr) => " · Ctrl+N şema",
+        (false, true, Lang::En) => " · Ctrl+N schematic",
+        (false, false, _) => "",
+    };
     let tr_hint = if app.lesson_show_translated {
         app.lang.pick("Ctrl+T orijinal", "Ctrl+T original")
     } else {
         app.lang.pick("Ctrl+T çevir", "Ctrl+T translate")
     };
     let nav = match app.lang {
-        Lang::Tr => format!("↑/↓ PgUp/PgDn kaydır · {tr_hint} · Boş Enter: quiz"),
-        Lang::En => format!("↑/↓ PgUp/PgDn scroll · {tr_hint} · Blank Enter: quiz"),
+        Lang::Tr => format!("↑/↓ PgUp/PgDn kaydır · {tr_hint}{notes_hint} · Boş Enter: quiz"),
+        Lang::En => format!("↑/↓ PgUp/PgDn scroll · {tr_hint}{notes_hint} · Blank Enter: quiz"),
     };
     let title = if app.lesson_topic.is_empty() {
         format!("{label} · {nav}")
@@ -1736,11 +1757,30 @@ fn draw_anki(frame: &mut Frame, content: Rect, app: &App) {
         draw_anki_review(frame, content, app, session);
         return;
     }
+    if let Some(summary) = &app.anki_summary {
+        draw_anki_summary(frame, content, app, summary);
+        return;
+    }
     match app.anki_view {
         AnkiView::Overview => draw_anki_overview(frame, content, app),
         AnkiView::Incubation => draw_anki_incubation(frame, content, app),
         AnkiView::Strategy => draw_anki_strategy(frame, content, app),
+        AnkiView::Browse => draw_anki_browse(frame, content, app),
     }
+}
+
+/// Sonraki günlerin kart sayılarını "▂▅ 3 ▁" gibi tek satırlık çubuklara çevirir.
+fn forecast_bars(days: &[usize]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max = days.iter().copied().max().unwrap_or(0).max(1);
+    days.iter()
+        .map(|&n| {
+            let bar = if n == 0 { ' ' } else { BARS[(n * 7).div_ceil(max).min(7)] };
+            format!("{bar}{n} ")
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 fn draw_anki_overview(frame: &mut Frame, content: Rect, app: &App) {
@@ -1765,7 +1805,7 @@ fn draw_anki_overview(frame: &mut Frame, content: Rect, app: &App) {
 
     let banner_height = if st.backlog_paused { 3 } else { 0 };
     let [stats_area, banner_area, tags_area] = Layout::vertical([
-        Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(banner_height),
         Constraint::Min(4),
     ])
@@ -1844,6 +1884,14 @@ fn draw_anki_overview(frame: &mut Frame, content: Rect, app: &App) {
                 Style::default().fg(MUTED),
             ),
         ]),
+        Line::from(Span::styled(
+            format!(
+                "{}: {}",
+                app.lang.pick("7 Gün Tahmini", "7-Day Forecast"),
+                forecast_bars(&st.forecast)
+            ),
+            Style::default().fg(ACCENT),
+        )),
         Line::from(vec![Span::styled(
             format!(
                 "{}: {selected_tag}   |   High-Yield [h]: {hy_badge}",
@@ -2182,6 +2230,99 @@ fn draw_anki_incubation(frame: &mut Frame, content: Rect, app: &App) {
     );
 }
 
+fn draw_anki_summary(
+    frame: &mut Frame,
+    content: Rect,
+    app: &App,
+    summary: &crate::app::AnkiSummary,
+) {
+    let pct = summary.good * 100 / summary.total.max(1);
+    let dur = if summary.duration_secs < 60 {
+        format!("{}s", summary.duration_secs)
+    } else {
+        format!("{}m {:02}s", summary.duration_secs / 60, summary.duration_secs % 60)
+    };
+    let mut text = match app.lang {
+        Lang::Tr => format!(
+            "### ✓ FSRS Oturumu Tamamlandı\n\n- **Çalışılan Kart:** {} (✓ {} hatırladım · ↻ {} tekrar)\n- **Doğruluk:** %{pct}\n- **Toplam Süre:** {dur}\n",
+            summary.total, summary.good, summary.again
+        ),
+        Lang::En => format!(
+            "### ✓ FSRS Session Complete\n\n- **Cards Reviewed:** {} (✓ {} good · ↻ {} again)\n- **Accuracy:** {pct}%\n- **Duration:** {dur}\n",
+            summary.total, summary.good, summary.again
+        ),
+    };
+    if !summary.slowest.is_empty() {
+        text.push_str(&format!(
+            "\n### {}\n",
+            app.lang.pick("En Yavaş Kartlar", "Slowest Cards")
+        ));
+        for (front, secs) in &summary.slowest {
+            text.push_str(&format!("- `{secs}s` {front}\n"));
+        }
+    }
+    if !summary.new_leeches.is_empty() {
+        text.push_str(&format!(
+            "\n### ⚠ {}\n",
+            app.lang.pick("Sülüğe Dönüşen Kartlar", "New Leech Cards")
+        ));
+        for front in &summary.new_leeches {
+            text.push_str(&format!("- {front}\n"));
+        }
+    }
+    text.push_str(app.lang.pick(
+        "\nEnter / Esc: Genel Bakışa dön",
+        "\nEnter / Esc: Back to Overview",
+    ));
+    panel_text(
+        frame,
+        content,
+        app.lang.pick("Oturum Özeti", "Session Summary"),
+        markdown(&text),
+        0,
+    );
+}
+
+fn draw_anki_browse(frame: &mut Frame, content: Rect, app: &App) {
+    let cards = app.browse_filtered();
+    let title = app.lang.pick("Kart Tarayıcı", "Card Browser");
+    let cursor = if app.anki_browse_typing { "▌" } else { "" };
+    let mut text = format!(
+        "{} /{}{cursor}   ({}/{})\n\n",
+        app.lang.pick("Ara", "Search"),
+        app.anki_browse_query,
+        cards.len().min(app.anki_browse_idx + 1),
+        cards.len()
+    );
+    if cards.is_empty() {
+        text.push_str(app.lang.pick("Eşleşen kart yok.", "No matching cards."));
+    } else {
+        let idx = app.anki_browse_idx.min(cards.len() - 1);
+        let rows = usize::from(content.height).saturating_sub(16).max(3);
+        let start = idx.saturating_sub(rows / 2);
+        for (i, card) in cards.iter().enumerate().skip(start).take(rows) {
+            let front: String = card.front.replace('\n', " ").chars().take(70).collect();
+            text.push_str(&format!(
+                "{} [{}] {front}\n",
+                if i == idx { "▶" } else { " " },
+                card.status.as_str()
+            ));
+        }
+        let card = cards[idx];
+        text.push_str(&format!(
+            "\n━━━━━━━━━━━━━━━━━━━━━━━━\n**{}** · {} · reps {} · lapses {}{}\n\n{}\n\n→ {}",
+            card.tag,
+            card.card_type.as_str(),
+            card.reps,
+            card.lapses,
+            if card.is_leech { " · leech" } else { "" },
+            card.front,
+            card.back
+        ));
+    }
+    panel_text(frame, content, title, markdown(&text), 0);
+}
+
 fn draw_anki_strategy(frame: &mut Frame, content: Rect, app: &App) {
     if app.anki_notes.is_empty() {
         paragraph(
@@ -2291,6 +2432,8 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
                     lang.pick("quiz'e geç", "quiz"),
                 ),
                 ("Ctrl+T", lang.pick("çevir/orijinal", "translate/orig")),
+                ("Ctrl+N", lang.pick("şema", "schematic")),
+                ("Ctrl+E", lang.pick("dışa aktar", "export")),
                 ("↑/↓ PgUp/PgDn", lang.pick("kaydır", "scroll")),
                 ("Esc", lang.pick("temizle / kapat", "clear / close")),
             ],
@@ -2318,6 +2461,8 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.tab == 4 && app.lesson.is_some() {
         return vec![
             ("Ctrl+T", lang.pick("çevir/orijinal", "translate/orig")),
+            ("Ctrl+N", lang.pick("şema", "schematic")),
+            ("Ctrl+E", lang.pick("dışa aktar", "export")),
             ("↑/↓ PgUp/PgDn", lang.pick("kaydır", "scroll")),
             ("Enter", lang.pick("quiz'e geç", "quiz")),
             ("Esc", lang.pick("kapat", "close")),
@@ -2410,13 +2555,22 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
                     if session.current().is_some_and(|c| c.is_leech) {
                         keys.insert(2, ("r", lang.pick("AI onar", "AI repair")));
                     }
+                    if !session.history.is_empty() {
+                        keys.insert(2, ("z", lang.pick("geri al", "undo")));
+                    }
                     keys
                 } else {
-                    vec![
+                    let mut keys = vec![
                         ("Space / Enter", lang.pick("cevabı aç", "reveal")),
                         ("Esc", lang.pick("çık", "exit")),
-                    ]
+                    ];
+                    if !session.history.is_empty() {
+                        keys.insert(1, ("z", lang.pick("geri al", "undo")));
+                    }
+                    keys
                 }
+            } else if app.anki_summary.is_some() {
+                vec![("Enter / Esc", lang.pick("kapat", "close"))]
             } else {
                 match app.anki_view {
                     AnkiView::Overview => vec![
@@ -2425,6 +2579,7 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
                         ("t / ←→", lang.pick("etiket", "tag")),
                         ("h", lang.pick("yüksek getiri", "high-yield")),
                         ("k", lang.pick("kuluçka", "incubation")),
+                        ("f", lang.pick("tarayıcı", "browse")),
                         ("s", lang.pick("strateji", "strategy")),
                         ("x", lang.pick("dışa aktar", "export")),
                     ],
@@ -2432,6 +2587,11 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
                         ("a / Enter", lang.pick("onayla", "approve")),
                         ("x", lang.pick("sil", "delete")),
                         ("←/→", lang.pick("gez", "browse")),
+                        ("Esc", lang.pick("geri", "back")),
+                    ],
+                    AnkiView::Browse => vec![
+                        ("/", lang.pick("ara", "search")),
+                        ("↑/↓", lang.pick("gez", "browse")),
                         ("Esc", lang.pick("geri", "back")),
                     ],
                     AnkiView::Strategy => vec![
@@ -3476,11 +3636,13 @@ mod tests {
             cards: vec![reloaded],
             position: 0,
             revealed: true,
+            started_at: std::time::Instant::now() - std::time::Duration::from_secs(9),
             shown_at: std::time::Instant::now() - std::time::Duration::from_secs(9),
             again_count: 0,
             good_count: 0,
             tag_filter: None,
             high_yield_only: false,
+            history: Vec::new(),
         });
         let review_tr = render(&app, 100, 30);
         assert!(review_tr.contains("HIZ ODAĞI!"), "{review_tr}");

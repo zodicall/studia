@@ -105,6 +105,7 @@ pub struct StudiaWorkspace {
     pub plan_chat_input: Entity<InputState>,
     pub anki_topic_input: Entity<InputState>,
     pub anki_count_input: Entity<InputState>,
+    pub anki_browse_input: Entity<InputState>,
 
     pub ask_md: CachedMarkdown,
     pub quiz_question_md: CachedMarkdown,
@@ -177,6 +178,12 @@ impl StudiaWorkspace {
             ))
         });
         let anki_count_input = cx.new(|cx| InputState::new(window, cx).default_value("15"));
+        let anki_browse_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(lang.pick(
+                "Kartlarda ara (ön yüz, arka yüz, etiket)…",
+                "Search cards (front, back, tag)…",
+            ))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -243,6 +250,16 @@ impl StudiaWorkspace {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &anki_browse_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
         let ask_md = CachedMarkdown::new("", cx);
         let quiz_question_md = CachedMarkdown::new("", cx);
         let quiz_feedback_md = CachedMarkdown::new("", cx);
@@ -295,6 +312,7 @@ impl StudiaWorkspace {
             plan_chat_input,
             anki_topic_input,
             anki_count_input,
+            anki_browse_input,
             ask_md,
             quiz_question_md,
             quiz_feedback_md,
@@ -657,6 +675,11 @@ impl StudiaWorkspace {
                 cx.notify();
                 return;
             }
+            if self.app.anki_summary.is_some() {
+                self.app.close_anki_summary();
+                cx.notify();
+                return;
+            }
             if self.app.session.is_some() && self.app.tab == self.app.session_tab {
                 self.run_app_action(|app| app.end_session_early(), cx);
                 return;
@@ -667,6 +690,10 @@ impl StudiaWorkspace {
         if self.app.tab == ANKI_TAB
             && let Some(session) = self.app.anki_session.as_ref()
         {
+            if key == "z" && !session.history.is_empty() {
+                self.run_app_action(|app| app.undo_anki_rating(), cx);
+                return;
+            }
             if !session.revealed && (key == "space" || key == "enter") {
                 self.app.reveal_anki_card();
                 cx.notify();

@@ -18,8 +18,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 fn render_anki_session(
@@ -42,6 +42,7 @@ fn render_anki_session(
     let exceeded = session.speed_focus_exceeded();
     let again_count = session.again_count;
     let good_count = session.good_count;
+    let can_undo = !session.history.is_empty();
     let busy = ws.app.is_busy();
 
     let speed_pct = ((elapsed as f32 / limit.max(1) as f32) * 100.0).clamp(0.0, 100.0);
@@ -544,7 +545,178 @@ fn render_anki_session(
                                         })),
                                 )
                             })
+                        })
+                        .when(can_undo, |row| {
+                            row.child(
+                                Button::new("anki-undo-btn")
+                                    .outline()
+                                    .large()
+                                    .icon(LucideIcon::RotateCcw)
+                                    .label(lang.pick("Geri Al", "Undo"))
+                                    .child(kbd_chip("Z", false, cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_app_action(|app| app.undo_anki_rating(), cx);
+                                    })),
+                            )
                         }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn format_summary_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn render_anki_summary(
+    ws: &mut StudiaWorkspace,
+    summary: &crate::app::AnkiSummary,
+    cx: &mut Context<StudiaWorkspace>,
+) -> impl IntoElement {
+    let lang = ws.app.lang;
+    let pct = summary.good * 100 / summary.total.max(1);
+    let dur = format_summary_duration(summary.duration_secs);
+
+    div()
+        .id("anki-summary-scroll")
+        .size_full()
+        .overflow_y_scrollbar()
+        .p_6()
+        .child(
+            v_flex()
+                .max_w(px(780.))
+                .mx_auto()
+                .gap_5()
+                .child(page_header(
+                    LucideIcon::Check,
+                    lang.pick("FSRS Oturumu Tamamlandı", "FSRS Session Complete"),
+                    None,
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(kpi_card(
+                            lang.pick("Çalışılan Kart", "Cards Reviewed"),
+                            format!("{}", summary.total),
+                            match lang {
+                                Lang::Tr => {
+                                    format!("✓ {} hatırladım · ↻ {} tekrar", summary.good, summary.again)
+                                }
+                                Lang::En => {
+                                    format!("✓ {} good · ↻ {} again", summary.good, summary.again)
+                                }
+                            },
+                            LucideIcon::Layers,
+                            cx.theme().primary,
+                            cx,
+                        ))
+                        .child(kpi_card(
+                            lang.pick("Doğruluk", "Accuracy"),
+                            format!("%{pct}"),
+                            match lang {
+                                Lang::Tr => format!("{}/{} doğru", summary.good, summary.total),
+                                Lang::En => format!("{}/{} good", summary.good, summary.total),
+                            },
+                            LucideIcon::Check,
+                            cx.theme().success,
+                            cx,
+                        ))
+                        .child(kpi_card(
+                            lang.pick("Toplam Süre", "Duration"),
+                            dur,
+                            match lang {
+                                Lang::Tr => format!(
+                                    "Kart başı ~{}s",
+                                    summary.duration_secs / (summary.total.max(1) as u64)
+                                ),
+                                Lang::En => format!(
+                                    "~{}s per card",
+                                    summary.duration_secs / (summary.total.max(1) as u64)
+                                ),
+                            },
+                            LucideIcon::Clock,
+                            cx.theme().info,
+                            cx,
+                        )),
+                )
+                .when(!summary.slowest.is_empty(), |col| {
+                    col.child(
+                        surface_card(cx)
+                            .p_5()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(lang.pick("En Yavaş Kartlar", "Slowest Cards")),
+                            )
+                            .children(summary.slowest.iter().enumerate().map(
+                                |(i, (front, secs))| {
+                                    h_flex()
+                                        .id(("summary-slow", i))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .py_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground)
+                                                .child(front.clone()),
+                                        )
+                                        .child(soft_pill(
+                                            format!("{secs}s"),
+                                            cx.theme().warning,
+                                            cx,
+                                        ))
+                                },
+                            )),
+                    )
+                })
+                .when(!summary.new_leeches.is_empty(), |col| {
+                    col.child(
+                        surface_card(cx)
+                            .p_5()
+                            .gap_2()
+                            .border_color(cx.theme().danger.opacity(0.6))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().danger)
+                                    .child(lang.pick(
+                                        "Sülüğe Dönüşen Kartlar (3+ unutma)",
+                                        "New Leech Cards (3+ lapses)",
+                                    )),
+                            )
+                            .children(summary.new_leeches.iter().map(|front| {
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("• {front}"))
+                            })),
+                    )
+                })
+                .child(
+                    h_flex().justify_center().child(
+                        Button::new("anki-summary-close-btn")
+                            .primary()
+                            .large()
+                            .label(lang.pick("Genel Bakışa Dön", "Back to Overview"))
+                            .child(kbd_chip("Esc", true, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.close_anki_summary();
+                                cx.notify();
+                            })),
+                    ),
                 ),
         )
         .into_any_element()
@@ -558,6 +730,9 @@ pub fn render(
     if ws.app.anki_session.is_some() {
         return render_anki_session(ws, _window, cx).into_any_element();
     }
+    if let Some(summary) = ws.app.anki_summary.clone() {
+        return render_anki_summary(ws, &summary, cx).into_any_element();
+    }
 
     let lang = ws.app.lang;
     let stats = ws.app.anki_stats.clone();
@@ -567,8 +742,35 @@ pub fn render(
         AnkiView::Overview => 0,
         AnkiView::Incubation => 1,
         AnkiView::Strategy => 2,
+        AnkiView::Browse => 3,
     };
     let inc_count = ws.app.anki_incubation.len();
+    let browse_query = ws.anki_browse_input.read(cx).value().to_string();
+    if view == AnkiView::Browse && ws.app.anki_browse_query != browse_query {
+        ws.app.anki_browse_query = browse_query;
+        ws.app.anki_browse_idx = 0;
+    }
+    let browse_total = if view == AnkiView::Browse {
+        ws.app.browse_filtered().len()
+    } else {
+        0
+    };
+    let browse_cards: Vec<fsrs_engine::Flashcard> = if view == AnkiView::Browse {
+        ws.app.browse_filtered().into_iter().take(300).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let browse_idx = ws.app.anki_browse_idx.min(browse_cards.len().saturating_sub(1));
+    let browse_input = ws.anki_browse_input.clone();
+    let browse_all = ws.app.anki_browse.len();
+    let browse_preview_md = browse_cards.get(browse_idx).map(|card| {
+        let front_src = encode_cloze_for_markdown(&card.front, true);
+        let back_src = encode_cloze_for_markdown(&card.back, true);
+        (
+            ws.inc_front_md.render_text(&front_src, cx),
+            ws.inc_back_md.render_text(&back_src, cx),
+        )
+    });
     let notes_count = ws.app.anki_notes.len();
     let tags = ws.app.anki_tags.clone();
     let tag_idx = ws.app.anki_tag_idx;
@@ -628,11 +830,13 @@ pub fn render(
                                         Lang::Tr => format!("Strateji Defteri ({notes_count})"),
                                         Lang::En => format!("Strategy Sheet ({notes_count})"),
                                     }),
+                                    Tab::new().label(lang.pick("Tarayıcı", "Browser")),
                                 ])
                                 .on_click(cx.listener(|this, idx, _, cx| {
                                     let next = match *idx {
                                         1 => AnkiView::Incubation,
                                         2 => AnkiView::Strategy,
+                                        3 => AnkiView::Browse,
                                         _ => AnkiView::Overview,
                                     };
                                     this.app.set_anki_view(next);
@@ -690,6 +894,19 @@ pub fn render(
                                 lang.pick("3+ kez unutulanlar", "3+ lapses"),
                                 LucideIcon::TriangleAlert,
                                 cx.theme().danger,
+                                cx,
+                            ))
+                            .child(kpi_card(
+                                lang.pick("7 Gün Tahmini", "7-Day Forecast"),
+                                format!("{}", stats.forecast.iter().sum::<usize>()),
+                                stats
+                                    .forecast
+                                    .iter()
+                                    .map(|n| n.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" · "),
+                                LucideIcon::Clock,
+                                cx.theme().success,
                                 cx,
                             )),
                     )
@@ -995,6 +1212,103 @@ pub fn render(
                                 ),
                         )
                     })
+                })
+                .when(view == AnkiView::Browse, |col| {
+                    col.child(
+                        surface_card(cx)
+                            .p_4()
+                            .gap_2()
+                            .child(Input::new(&browse_input).id("anki-browse-input"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(match lang {
+                                        Lang::Tr => format!(
+                                            "{browse_total} / {browse_all} kart (en fazla 300 gösterilir)"
+                                        ),
+                                        Lang::En => format!(
+                                            "{browse_total} / {browse_all} cards (showing up to 300)"
+                                        ),
+                                    }),
+                            ),
+                    )
+                    .when(browse_cards.is_empty(), |c| {
+                        c.child(
+                            surface_card(cx).p_6().items_center().child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(lang.pick("Eşleşen kart yok.", "No matching cards.")),
+                            ),
+                        )
+                    })
+                    .when_some(
+                        browse_cards.get(browse_idx).cloned().zip(browse_preview_md),
+                        |c, (card, (front_md, back_md))| {
+                            c.child(
+                                surface_card(cx)
+                                    .p_5()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(soft_pill(
+                                                card.status.as_str().to_string(),
+                                                cx.theme().primary,
+                                                cx,
+                                            ))
+                                            .child(soft_pill(card.tag.clone(), cx.theme().info, cx))
+                                            .when(card.is_leech, |r| {
+                                                r.child(soft_pill(
+                                                    lang.pick("Sülük Kart", "Leech"),
+                                                    cx.theme().danger,
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "reps {} · lapses {} · {}/{}",
+                                                        card.reps,
+                                                        card.lapses,
+                                                        browse_idx + 1,
+                                                        browse_cards.len()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(div().text_base().child(front_md))
+                                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                                    .child(div().text_base().child(back_md)),
+                            )
+                        },
+                    )
+                    .child(
+                        surface_card(cx).p_2().gap_0p5().children(
+                            browse_cards.iter().enumerate().map(|(i, card)| {
+                                let front: String =
+                                    card.front.replace('\n', " ").chars().take(110).collect();
+                                div()
+                                    .id(("browse-row", i))
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .when(i == browse_idx, |r| r.bg(cx.theme().secondary))
+                                    .hover(|r| r.bg(cx.theme().secondary.opacity(0.7)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.app.anki_browse_idx = i;
+                                        cx.notify();
+                                    }))
+                                    .child(front)
+                            }),
+                        ),
+                    )
                 })
                 .when(view == AnkiView::Strategy, |col| {
                     col.when(notes.is_empty(), |c| {

@@ -80,6 +80,30 @@ pub enum AnkiView {
     Overview,
     Incubation,
     Strategy,
+    /// Tüm kartları arama ile gezme (salt okunur).
+    Browse,
+}
+
+/// Geri alma ve oturum sonu özeti için tek bir kart puanlama kaydı.
+pub struct AnkiHistoryEntry {
+    pub card: Flashcard,
+    pub rating: BinaryRating,
+    pub requeued: bool,
+    pub duration_ms: i64,
+    pub became_leech: bool,
+}
+
+/// Biten bir FSRS oturumunun özeti (bellekte tutulur, kapatılınca temizlenir).
+#[derive(Clone, Debug)]
+pub struct AnkiSummary {
+    pub total: usize,
+    pub good: usize,
+    pub again: usize,
+    pub duration_secs: u64,
+    /// En yavaş kartlar (en fazla 3): (ön yüz özeti, saniye).
+    pub slowest: Vec<(String, u64)>,
+    /// Bu oturumda sülüğe dönüşen kartların ön yüz özetleri.
+    pub new_leeches: Vec<String>,
 }
 
 /// FSRS 2-buton aktif kart tekrar oturumu (yalnızca bellekte tutulur).
@@ -88,11 +112,14 @@ pub struct AnkiSession {
     pub cards: Vec<Flashcard>,
     pub position: usize,
     pub revealed: bool,
+    pub started_at: Instant,
     pub shown_at: Instant,
     pub again_count: usize,
     pub good_count: usize,
     pub tag_filter: Option<String>,
     pub high_yield_only: bool,
+    /// Geri alma ve özet yığını.
+    pub history: Vec<AnkiHistoryEntry>,
 }
 
 impl AnkiSession {
@@ -254,6 +281,9 @@ fn job_label(kind: &JobKind, lang: Lang) -> &'static str {
             "Generating review variations",
         ),
         JobKind::Lesson { .. } => lang.pick("Ders anlatımı hazırlanıyor", "Preparing lesson"),
+        JobKind::LessonNotes { .. } => {
+            lang.pick("Şematik not hazırlanıyor", "Preparing schematic notes")
+        }
         JobKind::Deneme { .. } => lang.pick(
             "Deneme sınavı hazırlanıyor (birkaç dakika sürebilir)",
             "Generating mock exam (may take a few minutes)",
@@ -498,6 +528,9 @@ pub struct App {
     /// Açık ders anlatımının çevrilmiş metni ve görünüm anahtarı (`self.lesson` değişmez).
     pub lesson_translated: Option<String>,
     pub lesson_show_translated: bool,
+    /// Açık dersin şematik defter notu (AI üretti; eski kayıtlarda yok) ve görünüm anahtarı.
+    pub lesson_notes: Option<crate::notes::Notes>,
+    pub lesson_show_notes: bool,
     /// Açık modal pencere (Plan oluşturucu, Plan düzenleyici, AI/Model ayarları).
     pub modal: Option<Modal>,
     /// CLI üzerinden canlı keşfedilen model listeleri önbelleği (ör. `agy models`).
@@ -518,9 +551,15 @@ pub struct App {
     pub anki_view: AnkiView,
     /// Aktif 2-butonlu FSRS kart tekrar oturumu.
     pub anki_session: Option<AnkiSession>,
+    /// Biten son FSRS oturumunun özeti.
+    pub anki_summary: Option<AnkiSummary>,
     /// Kuluçka (onay bekleyen) kartlar.
     pub anki_incubation: Vec<Flashcard>,
     pub anki_inc_idx: usize,
+    pub anki_browse: Vec<Flashcard>,
+    pub anki_browse_idx: usize,
+    pub anki_browse_query: String,
+    pub anki_browse_typing: bool,
     /// Sınav Tekniği Defteri notları.
     pub anki_notes: Vec<ExamTechniqueNote>,
     /// Quiz geri bildiriminde son yanlış cevaplanan `(question_id, chosen_idx)` (Cuotiben için).
@@ -651,6 +690,8 @@ impl App {
             feedback_translation: None,
             lesson_translated: None,
             lesson_show_translated: false,
+            lesson_notes: None,
+            lesson_show_notes: false,
             modal: None,
             discovered_models: std::collections::BTreeMap::new(),
             model_fetch_rx: None,
@@ -661,8 +702,13 @@ impl App {
             anki_high_yield_only: false,
             anki_view: AnkiView::Overview,
             anki_session: None,
+            anki_summary: None,
             anki_incubation: vec![],
             anki_inc_idx: 0,
+            anki_browse: Vec::new(),
+            anki_browse_idx: 0,
+            anki_browse_query: String::new(),
+            anki_browse_typing: false,
             anki_notes: vec![],
             last_wrong_choice: None,
         };
@@ -1067,6 +1113,8 @@ impl App {
         self.lesson_follow = false;
         self.lesson_translated = None;
         self.lesson_show_translated = false;
+        self.lesson_notes = None;
+        self.lesson_show_notes = false;
     }
 
     fn clear_active_translations(&mut self) {
@@ -1196,8 +1244,80 @@ impl App {
     }
 
     pub(crate) fn toggle_translate_lesson(&mut self) -> Result<()> {
+        // Çeviri anlatım metnine uygulanır; şematik görünümdeyken önce anlatıma dönülür.
+        if self.lesson_show_notes {
+            self.lesson_show_notes = false;
+            if self.lesson_translated.is_some() {
+                return Ok(());
+            }
+        }
         let generate = ai_translate_generate(&self.root, self.subject().ok(), self.lang);
         self.toggle_translate_lesson_with(generate)
+    }
+
+    /// Ders anlatımı ile şematik defter görünümü arasında geçiş yapar.
+    pub(crate) fn toggle_lesson_notes(&mut self) -> Result<()> {
+        if self.lesson.is_none() {
+            return Ok(());
+        }
+        if self.lesson_notes.is_none() {
+            let generate = ai_generate(&self.root, self.subject().ok(), self.lang);
+            return self.request_lesson_notes(generate);
+        }
+        self.lesson_show_notes = !self.lesson_show_notes;
+        self.scroll = 0;
+        self.lesson_follow = false;
+        self.lesson_max_scroll.set(u16::MAX);
+        Ok(())
+    }
+
+    /// Açık dersin şematik notunu ayrı bir AI isteğiyle üretir (NotebookLM'de not dersle
+    /// birlikte istenmez; eski kayıtlarda hiç yoktur).
+    fn request_lesson_notes(
+        &mut self,
+        generate: impl FnOnce(String, String) -> Result<String> + Send + 'static,
+    ) -> Result<()> {
+        let Some(lesson) = self.lesson.clone() else {
+            return Ok(());
+        };
+        self.lesson_show_notes = false;
+        self.begin_ai_with(
+            JobKind::LessonNotes {
+                topic: self.lesson_topic.clone(),
+                lesson,
+            },
+            generate,
+        )
+    }
+
+    /// Şematik notu `notes/` klasörüne PDF ve Markdown olarak yazar.
+    pub(crate) fn export_lesson_notes(&mut self) -> Result<()> {
+        let Some(notes) = self.lesson_notes.clone() else {
+            self.status = self
+                .lang
+                .pick(
+                    "Dışa aktarılacak şematik not yok. Önce Ctrl+N ile oluştur.",
+                    "No schematic notes to export. Create them first with Ctrl+N.",
+                )
+                .into();
+            return Ok(());
+        };
+        let done = crate::notes::export(&self.root, &self.lesson_topic, &notes, self.lang)?;
+        self.status = match (&done.pdf, self.lang) {
+            (Some(pdf), Lang::Tr) => format!("✓ Şematik not dışa aktarıldı: {}", pdf.display()),
+            (Some(pdf), Lang::En) => format!("✓ Schematic notes exported: {}", pdf.display()),
+            (None, Lang::Tr) => format!(
+                "✓ Markdown kaydedildi: {} · PDF üretilemedi: {}",
+                done.markdown.display(),
+                done.pdf_error.unwrap_or_default()
+            ),
+            (None, Lang::En) => format!(
+                "✓ Markdown saved: {} · PDF failed: {}",
+                done.markdown.display(),
+                done.pdf_error.unwrap_or_default()
+            ),
+        };
+        Ok(())
     }
 
     fn begin_plan_adapt_with(
@@ -1643,6 +1763,38 @@ impl App {
             return self.refresh();
         }
         if let Work::Ai { subject, kind } = &pending.work
+            && let JobKind::LessonNotes { topic, .. } = kind
+        {
+            let notes = result.and_then(|raw| {
+                match bot::save_job_in(&mut self.store, subject, kind, &raw, self.lang)? {
+                    JobResult::Notes(notes) => Ok(notes),
+                    _ => Err(invalid("unexpected result")),
+                }
+            });
+            match notes {
+                Ok(notes) => {
+                    self.store
+                        .save_lesson_notes(subject, self.lang, topic, &notes)?;
+                    // Bekleme sırasında başka derse geçildiyse yalnızca kaydedilir.
+                    if self.lesson.is_some() && self.lesson_topic == *topic {
+                        self.lesson_notes = Some(notes);
+                        self.lesson_show_notes = true;
+                        self.scroll = 0;
+                        self.lesson_follow = false;
+                        self.lesson_max_scroll.set(u16::MAX);
+                    }
+                    self.status = self
+                        .lang
+                        .pick("✓ Şematik not hazır.", "✓ Schematic notes ready.")
+                        .into();
+                }
+                Err(err) => {
+                    self.status = format!("{} ({err})", bot::failure_text_in(kind, self.lang));
+                }
+            }
+            return self.refresh();
+        }
+        if let Work::Ai { subject, kind } = &pending.work
             && matches!(kind, JobKind::PlanChat { .. })
         {
             match result {
@@ -1884,6 +2036,8 @@ impl App {
                         let suffix = self.lang.pick("(Kazanım Testi)", "(Quick Check)");
                         let topic = format!("{raw_topic} {suffix}");
                         self.lesson = Some(lesson.lesson.clone());
+                        self.lesson_notes = lesson.notes.clone();
+                        self.lesson_show_notes = false;
                         self.lesson_topic = raw_topic.clone();
                         self.lesson_turns.clear();
                         self.lesson_follow = false;
@@ -1903,6 +2057,10 @@ impl App {
                             &questions,
                             &[],
                         )?;
+                        if let Some(notes) = &lesson.notes {
+                            self.store
+                                .save_lesson_notes(&subject, self.lang, &raw_topic, notes)?;
+                        }
                         let course =
                             crate::course::CourseConfig::load_or_default(&self.root, &subject)?;
                         self.session = Some(
@@ -1958,7 +2116,7 @@ impl App {
                             .pick("✓ Çalışma planı oluşturuldu.", "✓ Study plan generated.")
                             .into();
                     }
-                    JobResult::PlanChat(_) | JobResult::PlanAdapt(_) => {}
+                    JobResult::PlanChat(_) | JobResult::PlanAdapt(_) | JobResult::Notes(_) => {}
                     JobResult::Flashcards { cards, tag } => {
                         self.tab = ANKI_TAB;
                         self.anki_view = AnkiView::Overview;
@@ -2465,6 +2623,8 @@ impl App {
             let suffix = self.lang.pick("(Kazanım Testi)", "(Quick Check)");
             let quiz_topic = format!("{topic} {suffix}");
             self.lesson = Some(lesson_text);
+            self.lesson_notes = self.store.load_lesson_notes(&subject, self.lang, topic)?;
+            self.lesson_show_notes = false;
             self.lesson_topic = topic.into();
             self.lesson_turns = saved_turns
                 .into_iter()
@@ -3461,18 +3621,115 @@ impl App {
             };
             return Ok(());
         }
+        self.anki_summary = None;
+        let now_inst = Instant::now();
         self.anki_session = Some(AnkiSession {
             subject,
             cards: queue.cards,
             position: 0,
             revealed: false,
-            shown_at: Instant::now(),
+            started_at: now_inst,
+            shown_at: now_inst,
             again_count: 0,
             good_count: 0,
             tag_filter: tag,
             high_yield_only: self.anki_high_yield_only,
+            history: Vec::new(),
         });
         self.scroll = 0;
+        Ok(())
+    }
+
+    /// Son puanı geri alır: kartın FSRS durumunu ve günlük kaydını eski haline getirir.
+    pub(crate) fn undo_anki_rating(&mut self) -> Result<()> {
+        let Some(session) = self.anki_session.as_mut() else {
+            return Ok(());
+        };
+        let Some(entry) = session.history.pop() else {
+            return Ok(());
+        };
+        self.store.restore_flashcard(&entry.card)?;
+        if entry.requeued {
+            session.cards.pop();
+        }
+        match entry.rating {
+            BinaryRating::Again => session.again_count = session.again_count.saturating_sub(1),
+            BinaryRating::Good => session.good_count = session.good_count.saturating_sub(1),
+        }
+        session.position = session.position.saturating_sub(1);
+        if let Some(slot) = session.cards.get_mut(session.position) {
+            *slot = entry.card;
+        }
+        session.revealed = false;
+        session.shown_at = Instant::now();
+        self.status = self
+            .lang
+            .pick("↶ Son puan geri alındı.", "↶ Last rating undone.")
+            .into();
+        self.scroll = 0;
+        self.refresh()
+    }
+
+    /// Aramaya uyan kartlar (ön/arka yüz, etiket, bağlam; büyük/küçük harf fark etmez).
+    pub fn browse_filtered(&self) -> Vec<&Flashcard> {
+        let q = self.anki_browse_query.trim().to_lowercase();
+        self.anki_browse
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || [&c.front, &c.back, &c.tag, &c.context_prefix]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_anki_browse(&mut self) -> Result<()> {
+        let subject = self.subject()?;
+        self.anki_browse = self.store.all_flashcards(&subject)?;
+        self.anki_browse_idx = 0;
+        self.anki_browse_query.clear();
+        self.anki_browse_typing = false;
+        self.anki_view = AnkiView::Browse;
+        self.scroll = 0;
+        Ok(())
+    }
+
+    fn browse_key(&mut self, key: KeyEvent) -> Result<()> {
+        let len = self.browse_filtered().len();
+        if self.anki_browse_typing {
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc => self.anki_browse_typing = false,
+                KeyCode::Backspace => {
+                    self.anki_browse_query.pop();
+                    self.anki_browse_idx = 0;
+                }
+                KeyCode::Char(ch) => {
+                    self.anki_browse_query.push(ch);
+                    self.anki_browse_idx = 0;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Char('/') => self.anki_browse_typing = true,
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.anki_browse_idx = (self.anki_browse_idx + 1).min(len - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.anki_browse_idx = self.anki_browse_idx.saturating_sub(1);
+            }
+            KeyCode::Esc | KeyCode::Char('b') => {
+                if self.anki_browse_query.is_empty() {
+                    self.anki_view = AnkiView::Overview;
+                } else {
+                    self.anki_browse_query.clear();
+                    self.anki_browse_idx = 0;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -3500,19 +3757,62 @@ impl App {
                 )
                 .into();
         }
-        if rating == BinaryRating::Again && outcome.updated.due <= Utc::now() {
+        let requeued = rating == BinaryRating::Again && outcome.updated.due <= Utc::now();
+        if requeued {
             session.cards.push(outcome.updated);
         }
+        session.history.push(AnkiHistoryEntry {
+            card,
+            rating,
+            requeued,
+            duration_ms,
+            became_leech: outcome.became_leech,
+        });
         session.position += 1;
         if session.position >= session.cards.len() {
             let total = session.again_count + session.good_count;
+            let pct = session.good_count * 100 / total.max(1);
+            let mut by_dur: Vec<(String, i64)> = session
+                .history
+                .iter()
+                .map(|e| {
+                    let preview: String = e
+                        .card
+                        .front
+                        .replace('\n', " ")
+                        .chars()
+                        .take(72)
+                        .collect();
+                    (preview, e.duration_ms)
+                })
+                .collect();
+            by_dur.sort_by(|a, b| b.1.cmp(&a.1));
+            let slowest = by_dur
+                .into_iter()
+                .take(3)
+                .map(|(front, ms)| (front, (ms.max(0) as u64) / 1000))
+                .collect();
+            let new_leeches = session
+                .history
+                .iter()
+                .filter(|e| e.became_leech)
+                .map(|e| e.card.front.replace('\n', " ").chars().take(72).collect())
+                .collect();
+            self.anki_summary = Some(AnkiSummary {
+                total,
+                good: session.good_count,
+                again: session.again_count,
+                duration_secs: session.started_at.elapsed().as_secs(),
+                slowest,
+                new_leeches,
+            });
             self.status = match self.lang {
                 Lang::Tr => format!(
-                    "✓ FSRS oturumu bitti: {total} kart (Hatırladım {}, Hatırlamadım {}).",
+                    "✓ FSRS oturumu bitti: {total} kart · %{pct} doğru (Hatırladım {}, Hatırlamadım {}).",
                     session.good_count, session.again_count
                 ),
                 Lang::En => format!(
-                    "✓ FSRS session done: {total} card(s) (Good {}, Again {}).",
+                    "✓ FSRS session done: {total} card(s) · {pct}% good (Good {}, Again {}).",
                     session.good_count, session.again_count
                 ),
             };
@@ -4328,6 +4628,12 @@ impl App {
                 KeyCode::Char('t') if control && input == Input::LessonChat => {
                     self.toggle_translate_lesson()?;
                 }
+                KeyCode::Char('n') if control && input == Input::LessonChat => {
+                    self.toggle_lesson_notes()?;
+                }
+                KeyCode::Char('e') if control && input == Input::LessonChat => {
+                    self.export_lesson_notes()?;
+                }
                 KeyCode::Esc => {
                     self.input.clear();
                     self.editing = None;
@@ -4385,6 +4691,12 @@ impl App {
         }
         if control && key.code == KeyCode::Char('t') && self.tab == 4 && self.lesson.is_some() {
             return self.toggle_translate_lesson();
+        }
+        if control && key.code == KeyCode::Char('n') && self.tab == 4 && self.lesson.is_some() {
+            return self.toggle_lesson_notes();
+        }
+        if control && key.code == KeyCode::Char('e') && self.tab == 4 && self.lesson.is_some() {
+            return self.export_lesson_notes();
         }
         if (key.code == KeyCode::Char('q') && !control)
             || (control && key.code == KeyCode::Char('c'))
@@ -4447,6 +4759,9 @@ impl App {
                         self.scroll = 0;
                         return Ok(());
                     }
+                    KeyCode::Char('z') | KeyCode::Char('u') if !session.history.is_empty() => {
+                        return self.undo_anki_rating();
+                    }
                     KeyCode::Char('1') if session.revealed => {
                         return self.rate_anki_card(BinaryRating::Again);
                     }
@@ -4476,8 +4791,20 @@ impl App {
                     }
                     _ => {}
                 }
+            } else if self.anki_summary.is_some() {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ')) {
+                    self.anki_summary = None;
+                    self.scroll = 0;
+                    return Ok(());
+                }
             } else {
+                if self.anki_view == AnkiView::Browse {
+                    return self.browse_key(key);
+                }
                 match key.code {
+                    KeyCode::Char('f') if self.anki_view == AnkiView::Overview => {
+                        return self.open_anki_browse();
+                    }
                     KeyCode::Esc | KeyCode::Char('b') if self.anki_view != AnkiView::Overview => {
                         self.anki_view = AnkiView::Overview;
                         self.scroll = 0;
@@ -5422,6 +5749,7 @@ impl App {
             self.clear_lesson_state();
         }
         self.anki_session = None;
+        self.anki_summary = None;
         self.anki_tag_idx = 0;
         self.anki_inc_idx = 0;
         self.anki_view = AnkiView::Overview;
@@ -5719,6 +6047,13 @@ impl App {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub(crate) fn close_anki_session(&mut self) {
         self.anki_session = None;
+        self.anki_summary = None;
+        self.scroll = 0;
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn close_anki_summary(&mut self) {
+        self.anki_summary = None;
         self.scroll = 0;
     }
 
@@ -5744,6 +6079,12 @@ impl App {
 
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub(crate) fn set_anki_view(&mut self, view: AnkiView) {
+        if view == AnkiView::Browse
+            && self.anki_view != AnkiView::Browse
+            && let Err(err) = self.open_anki_browse()
+        {
+            self.status = err.to_string();
+        }
         self.anki_view = view;
         self.scroll = 0;
     }
@@ -7132,7 +7473,12 @@ mod tests {
             |_, _| {
                 Ok(serde_json::json!({
                     "lesson": "### **Konu Özeti**\nSatır 1\nSatır 2\nKaynak: ders.md",
-                    "questions": numbered_questions(5)
+                    "questions": numbered_questions(5),
+                    "notes": {"title": "Cümle Yapısı", "blocks": [
+                        {"kind": "table", "title": "Öğeler", "headers": ["Öğe", "Soru"],
+                         "rows": [["Özne", "Kim?"], ["Yüklem", "Ne yaptı?"]]},
+                        {"kind": "chart", "title": "Uydurma", "labels": ["a"], "values": [1, 2]}
+                    ]}
                 })
                 .to_string())
             },
@@ -7141,6 +7487,38 @@ mod tests {
         complete(&mut app);
         assert_eq!(app.editing, Some(Input::LessonChat));
         assert_eq!(app.lesson_topic, "G00 Sentence Architecture");
+
+        // Şematik not dersle birlikte gelir; bozuk grafik bloğu atılır. Ctrl+N görünümü
+        // değiştirir, Ctrl+E notu `notes/` altına Markdown (ve yazı tipi varsa PDF) yazar.
+        let notes = app.lesson_notes.clone().expect("lesson notes");
+        assert_eq!(notes.blocks.len(), 1);
+        let ctrl = |app: &mut App, ch: char| {
+            app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+                .unwrap();
+        };
+        ctrl(&mut app, 'n');
+        assert!(app.lesson_show_notes);
+        ctrl(&mut app, 'e');
+        let exported: Vec<String> = fs::read_dir(root.path().join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            exported
+                .iter()
+                .any(|n| n.ends_with("-g00-sentence-architecture.md")),
+            "{exported:?}"
+        );
+        let md = fs::read_to_string(
+            root.path()
+                .join("notes")
+                .join(exported.iter().find(|n| n.ends_with(".md")).unwrap()),
+        )
+        .unwrap();
+        assert!(md.contains("| Özne | Kim? |"));
+        ctrl(&mut app, 'n');
+        assert!(!app.lesson_show_notes);
+        assert!(app.input.is_empty());
 
         // ↑ / ↓ tuşları arkadaki görev seçimini değiştirmeden ders metnini kaydırır.
         app.lesson_max_scroll.set(25);
@@ -7188,6 +7566,32 @@ mod tests {
         );
         assert_eq!(reopened.session.as_ref().unwrap().questions.len(), 5);
         assert!(reopened.status.contains("Kayıtlı ders anlatımı açıldı"));
+        assert_eq!(reopened.lesson_notes.as_ref(), Some(&notes));
+        assert!(!reopened.lesson_show_notes);
+
+        // Notsuz ders (NotebookLM veya eski kayıt): not ayrı bir istekle üretilir, gösterilir
+        // ve kaydedilir.
+        reopened.lesson_notes = None;
+        reopened
+            .request_lesson_notes(|prompt, schema| {
+                assert!(prompt.contains("Konu Özeti"));
+                assert!(!schema.contains("questions"));
+                Ok(r#"{"title":"Akış","blocks":[{"kind":"flow","items":["a","b","c"]}]}"#.into())
+            })
+            .unwrap();
+        complete(&mut reopened);
+        assert!(reopened.lesson_show_notes);
+        let fresh = reopened.lesson_notes.clone().expect("generated notes");
+        assert_eq!(fresh.title, "Akış");
+        let subject = reopened.subject().unwrap();
+        assert_eq!(
+            reopened
+                .store
+                .load_lesson_notes(&subject, reopened.lang, "G00 Sentence Architecture")
+                .unwrap(),
+            Some(fresh)
+        );
+        reopened.lesson_show_notes = false;
 
         // Boş Enter ile 5 soruluk Kazanım Testine geçilir.
         key(&mut reopened, KeyCode::Enter);
@@ -7735,6 +8139,21 @@ mod tests {
         // Back to Overview [Esc], export Anki .txt [x].
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.anki_view, AnkiView::Overview);
+        // Browse [f]: search narrows the list, Esc clears the query then returns.
+        key(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.anki_view, AnkiView::Browse);
+        let all = app.browse_filtered().len();
+        assert!(all >= 2);
+        key(&mut app, KeyCode::Char('/'));
+        for ch in "zzzz-no-such-card".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.browse_filtered().len(), 0);
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.browse_filtered().len(), all);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.anki_view, AnkiView::Overview);
         key(&mut app, KeyCode::Char('x'));
         assert!(app.status.contains("✓"));
         assert!(root.path().join("anki").exists());
@@ -7747,14 +8166,25 @@ mod tests {
         assert!(app.anki_session.as_ref().unwrap().revealed);
         key(&mut app, KeyCode::Char('2'));
         assert_eq!(app.store.flashcard(active[0].id).unwrap().unwrap().reps, 1);
+        // Undo [z] restores the card's FSRS state and the session counters.
+        key(&mut app, KeyCode::Char('z'));
+        let restored = app.store.flashcard(active[0].id).unwrap().unwrap();
+        assert_eq!(restored.reps, 0);
+        let session = app.anki_session.as_ref().unwrap();
+        assert_eq!((session.position, session.good_count), (0, 0));
+        assert!(!session.revealed && session.history.is_empty());
+        key(&mut app, KeyCode::Char(' '));
+        key(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.store.flashcard(active[0].id).unwrap().unwrap().reps, 1);
         assert!(app.anki_session.is_some());
         key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Char('1'));
-        // Card with Again returns to intraday queue -> press Esc to exit.
-        if app.anki_session.is_some() {
+        // Card with Again may finish session (showing summary) or requeue -> Esc closes either.
+        if app.anki_session.is_some() || app.anki_summary.is_some() {
             key(&mut app, KeyCode::Esc);
         }
         assert!(app.anki_session.is_none());
+        assert!(app.anki_summary.is_none());
 
         // Strategy Sheet sub-view [s].
         key(&mut app, KeyCode::Char('s'));

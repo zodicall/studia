@@ -42,7 +42,13 @@ fn render_lesson_studio(
     let turns = ws.app.lesson_turns.clone();
     let native_lang = ws.app.native_lang.clone();
 
-    let lesson_view = ws.lesson_md.render_text(&body, cx);
+    let has_notes = ws.app.lesson_notes.is_some();
+    let show_notes = has_notes && ws.app.lesson_show_notes;
+    let lesson_view = if show_notes && let Some(notes) = &ws.app.lesson_notes {
+        super::notes::render_notes(notes, &topic, lang, cx)
+    } else {
+        ws.lesson_md.render_text(&body, cx).into_any_element()
+    };
     let lesson_input = ws.lesson_chat_input.clone();
 
     div()
@@ -102,6 +108,51 @@ fn render_lesson_studio(
                                                 .flex_shrink_0()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .child(
+                                                        Button::new("lesson-notes-btn")
+                                                            .small()
+                                                            .map(|b| if show_notes { b.info() } else { b.outline() })
+                                                            .when(!has_notes, |b| {
+                                                                b.tooltip(lang.pick(
+                                                                    "Şematik notu AI ile oluştur",
+                                                                    "Generate schematic notes with AI",
+                                                                ))
+                                                            })
+                                                            .icon(if show_notes {
+                                                                LucideIcon::BookOpen
+                                                            } else {
+                                                                LucideIcon::NotebookPen
+                                                            })
+                                                            .label(if show_notes {
+                                                                lang.pick("Anlatım", "Lesson")
+                                                            } else {
+                                                                lang.pick("Şematik", "Schematic")
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.run_app_action(
+                                                                    |app| app.toggle_lesson_notes(),
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                )
+                                                .when(has_notes, |row| {
+                                                    row.child(
+                                                        Button::new("lesson-notes-export-btn")
+                                                            .small()
+                                                            .ghost()
+                                                            .icon(LucideIcon::FileDown)
+                                                            .tooltip(lang.pick(
+                                                                "Şematik notu PDF ve Markdown olarak dışa aktar",
+                                                                "Export schematic notes as PDF and Markdown",
+                                                            ))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.run_app_action(
+                                                                    |app| app.export_lesson_notes(),
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    )
+                                                })
                                                 .child(
                                                     Button::new("lesson-translate-btn")
                                                         .small()

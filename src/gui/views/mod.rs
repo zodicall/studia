@@ -1,6 +1,7 @@
 pub mod ask;
 pub mod cards;
 pub mod exams;
+pub mod notes;
 pub mod plan;
 pub mod quiz;
 pub mod stats;

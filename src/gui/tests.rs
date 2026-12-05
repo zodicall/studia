@@ -489,11 +489,23 @@ fn gui_sample_quiz_answers_and_fsrs_card_review_work(cx: &mut TestAppContext) {
 
     ws.read_with(cx, |ws, _| {
         assert!(ws.app.anki_session.is_none());
+        let summary = ws.app.anki_summary.as_ref().expect("summary shown");
+        assert_eq!((summary.total, summary.good, summary.again), (1, 1, 0));
         assert_eq!(
             ws.app.anki_stats.due_learning + ws.app.anki_stats.due_reviews,
             0
         );
         let _ = BinaryRating::Good;
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("anki-summary-close-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    ws.read_with(cx, |ws, _| {
+        assert!(ws.app.anki_summary.is_none());
     });
 }
 
@@ -534,6 +546,30 @@ fn gui_ai_settings_and_plan_editor_dialogs_open_and_close_cleanly(cx: &mut TestA
     ws.read_with(cx, |ws, _| {
         assert!(ws.app.modal.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn gui_lesson_toggles_schematic_notes_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("resources/Termo")).unwrap();
+    let mut app = StudiaApp::open_with(dir.path(), Lang::Tr).unwrap();
+    app.lesson = Some("### Konu\n- madde".into());
+    app.lesson_topic = "Termodinamik".into();
+    app.lesson_notes = crate::notes::sanitize(crate::notes::sample());
+    app.tab = 4;
+    let (handle, ws) = open_test_workspace(cx, app, true);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("lesson-notes-btn", cx);
+        window.render_frame(cx);
+        assert!(ws.read(cx).app.lesson_show_notes);
+        window.click("tb-theme-btn", cx);
+        window.render_frame(cx);
+        window.click("lesson-notes-btn", cx);
+        window.render_frame(cx);
+        assert!(!ws.read(cx).app.lesson_show_notes);
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -694,6 +730,19 @@ fn gui_renders_cloze_flashcards_and_latex_math_in_lessons_and_quiz(cx: &mut Test
         assert!(
             !inc_front.contains("{{c1::"),
             "incubation front should not show raw cloze braces, got: {inc_front}"
+        );
+
+        // 4. Browser view lists every card and renders the selected one.
+        ws.update(cx, |this, cx| {
+            this.app.set_anki_view(crate::app::AnkiView::Browse);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(!ws.read(cx).app.anki_browse.is_empty());
+        let browse_front = ws.read(cx).inc_front_md.rendered_text(cx);
+        assert!(
+            !browse_front.contains("{{c1::"),
+            "browser preview should not show raw cloze braces, got: {browse_front}"
         );
     })
     .unwrap();

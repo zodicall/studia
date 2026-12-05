@@ -73,6 +73,8 @@ pub struct FlashcardStats {
     pub leech_count: usize,
     pub strategy_notes_count: usize,
     pub avg_stability: f64,
+    /// Bugün (gecikenler dahil) ve sonraki 6 günün vadesi gelen kart sayısı.
+    pub forecast: [usize; 7],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +233,19 @@ impl Store {
                     "ALTER TABLE questions ADD COLUMN is_exam INTEGER NOT NULL DEFAULT 0;
                      UPDATE questions SET is_exam = 1 WHERE topic LIKE '%Deneme%';",
                 )?;
+            }
+            let tags: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT DISTINCT tag FROM flashcards")?;
+                stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+            };
+            for tag in tags {
+                let fixed = normalize_tag(&tag);
+                if fixed != tag {
+                    conn.execute(
+                        "UPDATE flashcards SET tag=?1 WHERE tag=?2",
+                        params![fixed, tag],
+                    )?;
+                }
             }
             Ok(())
         })();
@@ -950,6 +965,33 @@ impl Store {
         )
     }
 
+    /// Dersin şematik defter notunu ayrı anahtarda saklar (sohbet kaydı üzerine yazmaz).
+    pub fn save_lesson_notes(
+        &self,
+        subject: &str,
+        lang: crate::i18n::Lang,
+        topic: &str,
+        notes: &crate::notes::Notes,
+    ) -> Result<()> {
+        self.set_state(
+            &format!("lesson_notes:{subject}:{}:{topic}", lang.code()),
+            &serde_json::to_string(notes)?,
+        )
+    }
+
+    /// Kayıtlı şematik notu yükler; yoksa veya okunamıyorsa `None`.
+    pub fn load_lesson_notes(
+        &self,
+        subject: &str,
+        lang: crate::i18n::Lang,
+        topic: &str,
+    ) -> Result<Option<crate::notes::Notes>> {
+        let raw = self.state(&format!("lesson_notes:{subject}:{}:{topic}", lang.code()))?;
+        Ok(raw
+            .and_then(|r| serde_json::from_str::<crate::notes::Notes>(&r).ok())
+            .and_then(crate::notes::sanitize))
+    }
+
     /// Kayıtlı ders anlatımını, sorularını ve sohbet geçmişini yükler; yoksa `None`.
     pub fn load_lesson(
         &self,
@@ -1109,6 +1151,15 @@ impl Store {
         let now_str = now.to_rfc3339();
         let mut saved = Vec::with_capacity(cards.len());
         for card in cards {
+            let front_key = card.front.trim().to_lowercase();
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM flashcards WHERE subject=?1 AND lower(trim(front))=?2)",
+                params![card.subject, front_key],
+                |r| r.get(0),
+            )?;
+            if duplicate {
+                continue;
+            }
             let tag = normalize_tag(&card.tag);
             tx.execute(
                 "INSERT INTO flashcards(subject,tag,status,card_type,context_prefix,front,back,extra_context,mnemonic_hint,is_high_yield,is_leech,source_question_id,state,stability,stability_fast,difficulty,elapsed_days,scheduled_days,learning_step,reps,lapses,last_review,due,created_at) \
@@ -1365,6 +1416,35 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Bir kartı verilen anlık görüntüye döndürür ve onun son inceleme kaydını siler.
+    pub fn restore_flashcard(&mut self, u: &Flashcard) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM review_logs WHERE id=(SELECT MAX(id) FROM review_logs WHERE card_id=?1)",
+            [u.id],
+        )?;
+        tx.execute(
+            "UPDATE flashcards SET state=?1, stability=?2, stability_fast=?3, difficulty=?4, elapsed_days=?5, scheduled_days=?6, learning_step=?7, reps=?8, lapses=?9, is_leech=?10, last_review=?11, due=?12 WHERE id=?13",
+            params![
+                u.state.as_i64(),
+                u.stability,
+                u.stability_fast,
+                u.difficulty,
+                u.elapsed_days,
+                u.scheduled_days,
+                i64::from(u.learning_step),
+                u.reps,
+                u.lapses,
+                i64::from(u.is_leech),
+                u.last_review.map(|d| d.to_rfc3339()),
+                u.due.to_rfc3339(),
+                u.id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn flashcard_stats(&self, subject: &str, now: DateTime<Utc>) -> Result<FlashcardStats> {
         let active = self.load_flashcards_by_status(subject, CardStatus::Active)?;
         let total_active = active.len();
@@ -1411,6 +1491,14 @@ impl Store {
             |r| r.get(0),
         )?;
 
+        let mut forecast = [0usize; 7];
+        for c in active.iter().filter(|c| c.state != CardState::New) {
+            let day = (c.due.date_naive() - now.date_naive()).num_days().clamp(0, 99);
+            if let Some(slot) = forecast.get_mut(day as usize) {
+                *slot += 1;
+            }
+        }
+
         Ok(FlashcardStats {
             total_active,
             due_learning,
@@ -1423,6 +1511,7 @@ impl Store {
             leech_count,
             strategy_notes_count: usize::try_from(strategy_notes_count).unwrap_or(0),
             avg_stability,
+            forecast,
         })
     }
 
@@ -1524,6 +1613,16 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// Bir dersin t\u00fcm kartlar\u0131 (aktif, kulu\u00e7ka, askıda), en yeni \u00f6nce.
+    pub fn all_flashcards(&self, subject: &str) -> Result<Vec<Flashcard>> {
+        let mut out = Vec::new();
+        for status in [CardStatus::Active, CardStatus::Incubation, CardStatus::Suspended] {
+            out.extend(self.load_flashcards_by_status(subject, status)?);
+        }
+        out.sort_by_key(|c| std::cmp::Reverse(c.id));
+        Ok(out)
+    }
+
     fn load_flashcards_by_status(
         &self,
         subject: &str,
@@ -1582,7 +1681,28 @@ fn row_to_flashcard(row: &rusqlite::Row<'_>) -> Result<Flashcard> {
 }
 
 pub fn normalize_tag(raw: &str) -> String {
-    let cleaned = raw.trim();
+    // Boşluğu alt çizgiye, Türkçe harfleri ASCII'ye çevirir: "#YDS İngilizce" == "#YDS_Ingilizce".
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            ' ' => '_',
+            'İ' => 'I',
+            'ı' => 'i',
+            'Ş' => 'S',
+            'ş' => 's',
+            'Ğ' => 'G',
+            'ğ' => 'g',
+            'Ü' => 'U',
+            'ü' => 'u',
+            'Ö' => 'O',
+            'ö' => 'o',
+            'Ç' => 'C',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.as_str();
     if cleaned.is_empty() {
         "#Genel".into()
     } else if cleaned.starts_with('#') {

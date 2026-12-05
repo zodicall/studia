@@ -3,6 +3,7 @@ target_test/
 data/
 resources/
 anki/
+/notes/
 .cargo/
 tools/
 .env

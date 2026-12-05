@@ -396,7 +396,7 @@ impl Client {
 
 /// NotebookLM, bu uzunluğun üzerindeki sorguları `invalid_argument` ile reddediyor
 /// (ölçüm: ~5 bin karakter geçti, ~8 bin reddedildi).
-const MAX_QUERY_CHARS: usize = 6_000;
+pub(crate) const MAX_QUERY_CHARS: usize = 6_000;
 
 fn query_too_long(lang: Lang) -> Box<dyn std::error::Error + Send + Sync> {
     invalid(lang.pick(
@@ -1750,6 +1750,25 @@ fn extract_answer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lesson_output_validates_with_missing_or_odd_schematic_notes() {
+        let schema = crate::ai::lesson_schema();
+        let question = serde_json::json!({"question":"Q?","choices":["a","b","c","d","e"],
+            "answer_index":0,"explanation":"Doğru cevap: 'a'. Çünkü.","source":"x"});
+        let questions: Vec<_> = (0..5)
+            .map(|i| {
+                let mut q = question.clone();
+                q["question"] = format!("Q{i}?").into();
+                q
+            })
+            .collect();
+        let bare = serde_json::json!({"lesson":"L","questions":questions});
+        assert!(super::valid_output(&schema, &bare.to_string()));
+        let mut odd = bare.clone();
+        odd["notes"] = serde_json::json!({"blocks":[{"kind":"poster","title":"x"}]});
+        assert!(super::valid_output(&schema, &odd.to_string()));
+    }
+
     use super::*;
     use std::{
         io::{BufRead, BufReader, Write},

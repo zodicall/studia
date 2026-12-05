@@ -11,6 +11,7 @@ mod gui;
 mod i18n;
 mod modals;
 mod notebooklm;
+mod notes;
 mod plan;
 mod sources;
 mod store;

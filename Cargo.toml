@@ -31,4 +31,5 @@ rmcp = { version = "=3.5.1", default-features = false, features = ["client", "tr
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["rt", "time"] }
 sha2 = "0.10"
+ttf-parser = "0.25"
 gpui-kit = { version = "0.10.0", optional = true }

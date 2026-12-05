@@ -82,6 +82,9 @@ pub struct Question {
 pub struct Lesson {
     pub lesson: String,
     pub questions: Vec<Question>,
+    /// Şematik defter görünümü; bozuk ya da eksikse `None` (ders yine geçerlidir).
+    #[serde(default, deserialize_with = "crate::notes::deserialize_lenient")]
+    pub notes: Option<crate::notes::Notes>,
 }
 
 fn clamp_choices(choices_count: usize) -> usize {
@@ -103,17 +106,22 @@ fn quiz_array_schema(count: usize, choices_count: usize) -> Value {
     }})
 }
 
-pub fn lesson_schema_for(choices_count: usize) -> String {
-    json!({"type":"object","additionalProperties":false,
+/// `with_notes`: şematik not dersle aynı yanıtta istenir. NotebookLM'in sorgu uzunluğu
+/// sınırına sığmadığı için orada not ayrı istenir (`JobKind::LessonNotes`).
+pub fn lesson_schema_for(choices_count: usize, with_notes: bool) -> String {
+    let mut schema = json!({"type":"object","additionalProperties":false,
         "properties":{"lesson":{"type":"string","minLength":1},
             "questions":quiz_array_schema(5, choices_count)},
-        "required":["lesson","questions"]})
-    .to_string()
+        "required":["lesson","questions"]});
+    if with_notes {
+        schema["properties"]["notes"] = crate::notes::schema();
+    }
+    schema.to_string()
 }
 
 #[cfg(test)]
 pub fn lesson_schema() -> String {
-    lesson_schema_for(5)
+    lesson_schema_for(5, true)
 }
 
 /// Optional Markdown code fence (` ```json ... ``` ` or ` ``` ... ``` `) cleaner.
@@ -183,7 +191,9 @@ pub fn parse_lesson(raw: &str) -> Result<Lesson> {
     if lesson.lesson.trim().is_empty() {
         return Err(invalid("AI ders anlatımı boş / AI lesson body is empty."));
     }
+    lesson.lesson = crate::notes::strip_citations(&lesson.lesson);
     for q in &mut lesson.questions {
+        q.explanation = crate::notes::strip_citations(&q.explanation);
         for c in &mut q.choices {
             *c = clean_choice(c).to_string();
         }
@@ -978,6 +988,7 @@ pub fn parse_quiz(raw: &str, count: usize) -> Result<Vec<Question>> {
             serde_json::from_str(cleaned)?
         };
     for q in &mut questions {
+        q.explanation = crate::notes::strip_citations(&q.explanation);
         for c in &mut q.choices {
             *c = clean_choice(c).to_string();
         }
@@ -3589,7 +3600,7 @@ mod tests {
             json!(4)
         );
 
-        let clamped: Value = serde_json::from_str(&lesson_schema_for(2)).unwrap();
+        let clamped: Value = serde_json::from_str(&lesson_schema_for(2, true)).unwrap();
         assert_eq!(
             clamped["properties"]["questions"]["items"]["properties"]["choices"]["minItems"],
             json!(4)
